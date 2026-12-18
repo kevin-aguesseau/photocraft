@@ -633,6 +633,9 @@ pub struct Services {
     /// Encode and write in one step on a worker thread, so a large save doesn't freeze the
     /// window (#2017). With background jobs on, saves use it instead of `export` and `write`.
     pub save_file: Option<SaveFileFn>,
+    /// The folder the app keeps its settings in; the Assistant saves its conversations there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub settings_dir: Option<std::path::PathBuf>,
     /// File access used only by control/MCP requests. Interactive dialogs keep
     /// using `file_dialog` and `write` with the user's authority.
     pub automation_read: Option<AutomationReadFn>,

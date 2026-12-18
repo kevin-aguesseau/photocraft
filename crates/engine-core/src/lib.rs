@@ -86,6 +86,7 @@ pub mod registry;
 mod session;
 mod type_info_context;
 
+pub use action_history::HistoryMark;
 pub use actions_record::ActionRecording;
 pub use cmd as commands;
 pub use cmd::actions_cmds;

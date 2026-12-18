@@ -1,0 +1,334 @@
+//! The Assistant: a chat that edits the open document (`panels/assistant_panel.rs` draws it).
+//!
+//! A turn runs on a worker thread ([`photocraft_assistant::run_turn`]). Its tool calls come back here
+//! as control requests and run on the UI thread through [`crate::control::handle`], the path the
+//! automation interface takes, behind a gate of the assistant's own ([`gate`]). When a turn ends
+//! its steps become one, so a single Undo takes the whole request back.
+
+mod edits;
+mod host;
+mod message;
+mod picture;
+mod turn;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Sender, channel};
+
+use craft::automation::control::{ControlChannel, ControlRequest};
+use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
+use photocraft_assistant::keychain::{self, Keychain, SecretStore};
+use photocraft_assistant::store::{self, Conversation, Store, Summary};
+use photocraft_assistant::{Ask, Memory};
+use photocraft_doc::DocId;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::PhotocraftApp;
+
+pub(crate) use edits::{LastEdit, can_compare, canvas_key, display_doc, hold_compare, last_edit, set_strength, undo};
+pub(crate) use message::{Chip, Message, Role};
+pub(crate) use turn::{agree, drain, job_ended, send};
+
+/// The panel's id in the registry.
+pub(crate) const PANEL: &str = "assistant";
+
+/// The choices that outlive a session.
+const CHOICES: SaveKey = SaveKey::new("photocraft.assistant");
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Choices {
+    /// The model's id; an empty or unknown one is the default.
+    pub model: String,
+    /// The person has agreed to send messages and previews to OpenAI.
+    pub agreed: bool,
+}
+
+/// What the panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum View {
+    #[default]
+    Chat,
+    Recipes,
+    History,
+}
+
+/// Where the OpenAI key comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Unknown,
+    Missing,
+    Saved,
+    Environment,
+}
+
+/// What a turn waits for the person to answer.
+pub(crate) enum Question {
+    Allow { ask: Ask, what: String, answer: Sender<bool> },
+    Plan { title: String, steps: Vec<String>, answer: Sender<bool> },
+}
+
+impl Question {
+    fn answer(self, yes: bool) {
+        let (Question::Allow { answer, .. } | Question::Plan { answer, .. }) = self;
+        // The turn may have been stopped meanwhile.
+        let _ = answer.send(yes);
+    }
+}
+
+pub(crate) struct Assistant {
+    pub messages: Vec<Message>,
+    pub draft: String,
+    /// Explain how to do it and change nothing.
+    pub show_me: bool,
+    pub view: View,
+    pub key: Key,
+    pub key_draft: String,
+    pub key_open: bool,
+    pub key_error: Option<String>,
+    pub question: Option<Question>,
+    /// The first message waits for the person to agree to sending it.
+    pub asking_consent: bool,
+    /// Estimated cost of this conversation, US dollars.
+    pub spent: f64,
+    pub past: Vec<Summary>,
+    /// The conversation whose Delete waits for a second click.
+    pub confirm_delete: Option<String>,
+    pub store_error: Option<String>,
+    /// Counts what changes here without input to the panel, for its version.
+    pub changes: u64,
+    /// The conversation as the model gets it.
+    history: Vec<Value>,
+    memory: HashMap<DocId, Memory>,
+    /// The open conversation's id and when it started, once it has a message.
+    conversation: Option<(String, u64)>,
+    document: Option<String>,
+    running: Option<turn::Running>,
+    last: Option<LastEdit>,
+    requests: Sender<ControlRequest>,
+    channel: Option<ControlChannel>,
+    /// Stands in for the Keychain in tests.
+    pub secrets: Option<Box<dyn SecretStore>>,
+    /// Stands in for OpenAI in tests.
+    pub endpoint: Option<String>,
+}
+
+impl Default for Assistant {
+    fn default() -> Self {
+        let (requests, rx) = channel();
+        Assistant {
+            messages: Vec::new(),
+            draft: String::new(),
+            show_me: false,
+            view: View::Chat,
+            key: Key::Unknown,
+            key_draft: String::new(),
+            key_open: false,
+            key_error: None,
+            question: None,
+            asking_consent: false,
+            spent: 0.0,
+            past: Vec::new(),
+            confirm_delete: None,
+            store_error: None,
+            changes: 0,
+            history: Vec::new(),
+            memory: HashMap::new(),
+            conversation: None,
+            document: None,
+            running: None,
+            last: None,
+            requests,
+            channel: Some(ControlChannel::new(rx)),
+            secrets: None,
+            endpoint: None,
+        }
+    }
+}
+
+impl Assistant {
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub fn conversation_id(&self) -> Option<&str> {
+        self.conversation.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    fn with_secrets<T>(&self, f: impl FnOnce(&dyn SecretStore) -> T) -> T {
+        match &self.secrets {
+            Some(s) => f(s.as_ref()),
+            None => f(&Keychain::default()),
+        }
+    }
+
+    /// Look the key up, once: the panel calls this when it first shows.
+    pub fn find_key(&mut self) {
+        if std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+            self.key = Key::Environment;
+            return;
+        }
+        self.key = match self.with_secrets(|s| s.get()) {
+            Ok(Some(_)) => Key::Saved,
+            Ok(None) => Key::Missing,
+            Err(e) => {
+                self.key_error = Some(e);
+                Key::Missing
+            }
+        };
+        self.key_open = self.key == Key::Missing;
+    }
+
+    /// Keep the typed key in the Keychain and forget the typed text.
+    pub fn save_key(&mut self) {
+        let key = std::mem::take(&mut self.key_draft);
+        if !keychain::valid_key(key.trim()) {
+            self.key_error = Some(tl!("That doesn't look like an OpenAI API key. Keys start with sk-.").to_string());
+            return;
+        }
+        match self.with_secrets(|s| s.set(key.trim())) {
+            Ok(()) => (self.key, self.key_open, self.key_error) = (Key::Saved, false, None),
+            Err(e) => self.key_error = Some(e),
+        }
+    }
+
+    pub fn remove_key(&mut self) {
+        match self.with_secrets(|s| s.delete()) {
+            Ok(()) => (self.key, self.key_open, self.key_error) = (Key::Missing, true, None),
+            Err(e) => self.key_error = Some(e),
+        }
+    }
+
+    /// Answer what the turn waits for.
+    pub fn answer(&mut self, yes: bool) {
+        if let Some(q) = self.question.take() {
+            q.answer(yes);
+        }
+    }
+
+    /// Start a new conversation; the current one was saved after each turn.
+    pub fn start_over(&mut self) {
+        if self.running() {
+            return;
+        }
+        self.messages.clear();
+        self.history.clear();
+        self.memory.clear();
+        self.spent = 0.0;
+        self.conversation = None;
+        self.document = None;
+        self.last = None;
+        self.view = View::Chat;
+    }
+
+    /// The last reply, which a running turn writes into.
+    fn reply(&mut self) -> Option<&mut Message> {
+        self.messages.iter_mut().rev().find(|m| m.role == Role::Assistant)
+    }
+}
+
+pub(crate) fn choices(app: &PhotocraftApp) -> Choices {
+    saved_value(app.ctx(), &CHOICES)
+}
+
+pub(crate) fn choose(app: &PhotocraftApp, change: impl FnOnce(&mut Choices)) {
+    let mut choices = choices(app);
+    change(&mut choices);
+    set_saved_value(app.ctx(), &CHOICES, choices);
+}
+
+/// Stop the turn. It ends after the step it is in; a background job it waits for is cancelled.
+pub(crate) fn stop(app: &mut PhotocraftApp) {
+    app.assistant.answer(false);
+    let Some(running) = &app.assistant.running else { return };
+    running.cancel.store(true, Ordering::Relaxed);
+    if let Some(job) = running.job {
+        // A job that can't be cancelled any more ends by itself.
+        let _ = crate::jobs_ui::try_cancel(app, photocraft_engine::jobs::JobId(job));
+    }
+}
+
+// ---- saved conversations ----
+
+fn conversations(app: &PhotocraftApp) -> Option<Store> {
+    app.services.settings_dir.clone().map(|dir: PathBuf| Store::in_settings(&dir))
+}
+
+/// Whether conversations can be kept here.
+pub(crate) fn keeps_conversations(app: &PhotocraftApp) -> bool {
+    app.services.settings_dir.is_some()
+}
+
+fn save(app: &mut PhotocraftApp) {
+    let (Some(store), Some((id, created))) = (conversations(app), app.assistant.conversation.clone()) else { return };
+    let model = photocraft_assistant::model(&choices(app).model).id.to_string();
+    let a = &app.assistant;
+    let first = a.messages.iter().find(|m| m.role == Role::User).map_or("", |m| m.text.as_str());
+    let saved = store.save(&Conversation {
+        id,
+        title: store::title_from(first),
+        created,
+        updated: store::now_ms(),
+        document: a.document.clone(),
+        model,
+        spent: a.spent,
+        messages: a.messages.iter().map(Message::to_json).collect(),
+        history: store::without_images(&a.history),
+    });
+    app.assistant.store_error = saved.err();
+}
+
+/// Show the list of past conversations.
+pub(crate) fn show_history(app: &mut PhotocraftApp) {
+    app.assistant.past = conversations(app).map(|s| s.list()).unwrap_or_default();
+    app.assistant.confirm_delete = None;
+    app.assistant.view = View::History;
+}
+
+/// Open a past conversation, to read it or carry on.
+pub(crate) fn open(app: &mut PhotocraftApp, id: &str) {
+    let Some(store) = conversations(app).filter(|_| !app.assistant.running()) else { return };
+    match store.load(id) {
+        Ok(c) => {
+            let a = &mut app.assistant;
+            a.start_over();
+            a.messages = c.messages.iter().filter_map(Message::from_json).collect();
+            a.history = c.history;
+            a.spent = c.spent;
+            a.document = c.document;
+            a.conversation = Some((c.id, c.created));
+            a.store_error = None;
+        }
+        Err(e) => app.assistant.store_error = Some(e),
+    }
+}
+
+pub(crate) fn delete(app: &mut PhotocraftApp, id: &str) {
+    let Some(store) = conversations(app) else { return };
+    match store.delete(id) {
+        Ok(()) => {
+            if app.assistant.conversation_id() == Some(id) {
+                app.assistant.start_over();
+            }
+            show_history(app);
+        }
+        Err(e) => app.assistant.store_error = Some(e),
+    }
+}
+
+/// What the assistant's commands pass before they run, also inside a command that runs others. The
+/// worker checks the same list first; this one holds whatever the worker does.
+fn gate(command: &str, params: &Value) -> photocraft_engine::Result<()> {
+    // Not offered to the model; the undo tool goes back to a state of its own turn with it.
+    if command == "history.selectState" {
+        return Ok(());
+    }
+    photocraft_assistant::policy::refused(command, params).map_or(Ok(()), |message| {
+        Err(photocraft_engine::EngineError::Automation { code: photocraft_engine::error::AutomationErrorCode::CommandDisabled, message })
+    })
+}
+
+#[cfg(test)]
+mod tests;

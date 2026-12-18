@@ -266,6 +266,9 @@ pub(crate) static PANELS: &[PanelEntry] = &[
             |app, ui| super::type_panels_ui::styles::panel(app, ui, true),
         )
     },
+    // The Assistant scrolls its conversation itself. A build for the web has no panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    panel(crate::assistant::PANEL, || tl!("Assistant").to_string(), "chat", 240.0, super::assistant_panel::body),
     // Glyphs and Measurement Log hold collections that scroll themselves.
     floating("glyphs", || tl!("Glyphs").to_string(), "text_cursor", [360.0, 320.0], super::type_panels_ui::glyphs::body),
     // The Timeline docks below the canvas; it lays out its own tracks.
@@ -432,9 +435,14 @@ fn full_layout() -> Layout<String> {
     let expanded = Column::new(EXPANDED_GROUPS.iter().map(|key| workspace_group(key)).collect());
     let icons =
         Column::new(LEGACY_GROUPS.iter().map(|(key, _)| *key).filter(|key| !EXPANDED_GROUPS.contains(key)).map(workspace_group).collect()).with_iconic(true);
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "the web has no Assistant"))]
+    let mut end = vec![expanded, icons];
+    // The Assistant gets a column of its own beside the canvas, as high as the window: a conversation needs the room.
+    #[cfg(not(target_arch = "wasm32"))]
+    end.push(Column::new(vec![Group::new(vec![crate::assistant::PANEL.to_owned()], 0)]));
     let canvas =
         Node::split(Axis::Y, SplitSize::FixedSecond(TIMELINE_HEIGHT), Node::tabs(vec![CANVAS.to_owned()], 0), Node::tabs(vec!["timeline".to_owned()], 0));
-    let beside = Node::split(Axis::X, SplitSize::Ratio(0.8), canvas, Node::dock(DockEdge::End, vec![expanded, icons]));
+    let beside = Node::split(Axis::X, SplitSize::Ratio(0.8), canvas, Node::dock(DockEdge::End, end));
     let root = Node::split(Axis::X, SplitSize::FixedFirst(TOOLBAR_DOCK_WIDTH), Node::dock(DockEdge::Start, vec![toolbar]), beside);
     // Ids from the table order, so the built-in layout's windows are the same on every build of it.
     let floating = PANELS

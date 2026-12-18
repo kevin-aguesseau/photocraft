@@ -33,6 +33,7 @@
 | Read | Why |
 |---|---|
 | `docs/architecture.md` | Crate map, dependency layers, the engine/UI seam, document model |
+| `docs/assistant.md` | The Assistant panel: what it may do, how a request runs, trying it without OpenAI |
 | `docs/development.md` | Build, test, run, drive the app programmatically, debug tricks |
 | `docs/contributing.md` | Rules: clean-room, tests, layering, style, commits; the "add a command" checklist |
 | `docs/control-protocol.md` | JSON control channel: how agents drive and screenshot the running app |

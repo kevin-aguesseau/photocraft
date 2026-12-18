@@ -148,6 +148,7 @@ impl PhotocraftApp {
         if let Some(channel) = self.control.as_mut() {
             channel.job_finished(job.0, reply);
         }
+        crate::assistant::job_ended(self, job.0, reply);
     }
 
     /// The app is closing: release pending screenshots' image budget and answer their requests;

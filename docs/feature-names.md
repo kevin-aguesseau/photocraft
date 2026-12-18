@@ -32,3 +32,9 @@ This is a naming record, not a legal determination.
 A filter that stands in the layer stack on its own, applied to the layers beneath it, is a **filter
 layer** (Layer › New Filter Layer, `docs/filter-layers.md`). The name describes the feature in
 plain words and uses no other product's name for it.
+
+## Assistant
+
+The chat panel that edits the open document is the **Assistant** (Window › Assistant,
+`docs/assistant.md`). Its ready-made requests are **recipes**: Clean up layers, Portrait polish and
+Social sizes. All are plain descriptions and use no other product's name.

@@ -85,7 +85,12 @@ pub(crate) fn options_bar_layout(app: &PhotocraftApp) -> u64 {
 
 /// [`options_bar`] with `transform` as the open Free Transform's key.
 fn options_bar_of(app: &PhotocraftApp, transform: Option<u64>) -> u64 {
-    let panels = (super::panel_docking::is_shown(app, "brushSettings"), super::panel_docking::is_shown(app, "cloneSource"), app.ui.tool_preset_picker);
+    let panels = (
+        super::panel_docking::is_shown(app, "assistant"),
+        super::panel_docking::is_shown(app, "brushSettings"),
+        super::panel_docking::is_shown(app, "cloneSource"),
+        app.ui.tool_preset_picker,
+    );
     let sessions = (panels, transform, crate::puppet_ui::bar_key(app), crate::perspective_ui::bar_key(app), crate::crop_ui::bar::bar_key(app));
     // Confirming a color already first in Recents changes the Frame stroke without changing preferences.
     let frame_stroke = (app.ui.tool == Tool::Frame).then(|| serialized(&app.ui.frame_tool.stroke));
@@ -277,6 +282,9 @@ pub(crate) fn panel(app: &PhotocraftApp, id: &str) -> u64 {
         "patterns" | "styles" | "shapes" | "toolPresets" => settings(app, super::preset_browser::panel_key(app, id)),
         // With a gradient fill layer selected, the editor shows that layer's Properties.
         "gradientEditor" => version(app, colours(app)),
+        // A turn writes its reply and asks its questions from a thread of its own.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::assistant::PANEL => version(app, app.assistant.changes),
         _ => version(app, ()),
     }
 }
@@ -392,6 +400,11 @@ fn colours(app: &PhotocraftApp) -> [u32; 8] {
 /// The previews the canvas shows in place of the document (a dialog's, a panel's or a list's), which no input to the
 /// canvas changes: in the canvas version and the Navigator's, whose thumbnail composites the same display document.
 fn previews(app: &PhotocraftApp) -> u64 {
+    // The image from before the assistant's latest edit, held in its panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    let compared = crate::assistant::canvas_key;
+    #[cfg(target_arch = "wasm32")]
+    let compared = |_: &PhotocraftApp| None::<u64>;
     let shown = (
         crate::transform_tool::preview_ready(app),
         adjustment_preview(app),
@@ -410,6 +423,7 @@ fn previews(app: &PhotocraftApp) -> u64 {
             crate::gradient_ui::canvas_key(app),
             crate::layers_panel_ui::reorder_canvas_key(app),
             crate::cam_preview::canvas_key(app),
+            compared(app),
         ),
     );
     let followed = (

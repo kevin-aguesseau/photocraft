@@ -1,0 +1,16 @@
+[package]
+name = "photocraft-assistant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PhotoCraft's AI assistant (L0): a chat agent that edits the open document through the command registry"
+
+[lints]
+workspace = true
+
+# Native only: on wasm32 the crate is empty (no blocking HTTPS client and no key store there).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json = { workspace = true }
+log = { workspace = true }
+# The HTTPS client craft-font-store already brings in, with the same features.
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

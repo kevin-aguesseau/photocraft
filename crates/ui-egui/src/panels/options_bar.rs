@@ -123,6 +123,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let hint = crate::layer_style::canvas_drag_hint(app);
     let ending = ending(app, tool);
     // The bar's right end stays for every tool. It reads only copies of the app's state: the body holds the app.
+    let assistant = (!cfg!(target_arch = "wasm32")).then(|| super::panel_docking::is_shown(app, "assistant"));
     let searching = app.ui.palette.open;
     let workspaces = crate::workspace_ui::switcher_entries(&app.workspaces.set);
     let mut ends = Vec::new();
@@ -144,7 +145,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         if crate::export_dialog::share_supported() {
             share_button(ui, share_enabled, &mut share_clicked);
         }
-        right_end(ui, searching, &workspaces, &mut ends);
+        right_end(ui, assistant, searching, &workspaces, &mut ends);
     });
     // The bar's dropdowns take the wheel without a click; its number fields only once clicked into, and then over the
     // bar's body (not its leading or trailing group, which lie outside the scope's area) but not over the canvas
@@ -173,6 +174,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // The bar may run its right end more than once in a pass (it measures it first); each request runs once.
     for end in ends {
         match end {
+            RightEnd::Assistant => run_menu_command(app, ui.ctx(), ASSISTANT),
             RightEnd::Search => run_menu_command(app, ui.ctx(), "edit.search"),
             RightEnd::Workspace(pick) => run_menu_command(app, ui.ctx(), &pick.command()),
         }
@@ -182,20 +184,31 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 /// What the bar's right end asked for this pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RightEnd {
+    /// The Assistant button was clicked.
+    Assistant,
     /// The Search button was clicked.
     Search,
     /// A row of the workspace switcher's menu was picked.
     Workspace(crate::workspace_ui::SwitcherPick),
 }
 
-/// The bar's right end: the Search button, which opens and closes the search Edit › Search opens, then the workspace
+/// The menu command that shows and hides the Assistant panel.
+const ASSISTANT: &str = "window.panel.assistant";
+
+/// The bar's right end: the Assistant button (`assistant` is whether its panel shows; the web has none), the Search button, which opens and closes the search Edit › Search opens, then the workspace
 /// switcher, whose menu runs the Window › Workspace commands (`workspaces` are its rows).
-fn right_end(ui: &mut egui::Ui, searching: bool, workspaces: &[Entry<crate::workspace_ui::SwitcherPick>], ends: &mut Vec<RightEnd>) {
+fn right_end(ui: &mut egui::Ui, assistant: Option<bool>, searching: bool, workspaces: &[Entry<crate::workspace_ui::SwitcherPick>], ends: &mut Vec<RightEnd>) {
     let mut send = |end: RightEnd| {
         if !ends.contains(&end) {
             ends.push(end);
         }
     };
+    if let Some(shown) = assistant {
+        let tip = tl!("Assistant: edit by asking");
+        if IconButton::new(IconId::new("chat")).label(tip.to_owned()).tooltip(tip).selected(shown).show(ui).clicked() {
+            send(RightEnd::Assistant);
+        }
+    }
     let tip = tl!("Search for tools, help, and more");
     let search = IconButton::new(IconId::new("search")).label(tip.to_owned()).tooltip(tip).selected(searching).show(ui);
     if search.clicked() {

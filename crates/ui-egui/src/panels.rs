@@ -22,6 +22,8 @@ pub(crate) mod adjustment_bottom_row;
 mod adjustment_bottom_row_tests;
 pub mod apply_color;
 pub mod apply_data_set_ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod assistant_panel;
 pub(crate) mod blend_preview;
 #[cfg(test)]
 mod blend_rows_tests;

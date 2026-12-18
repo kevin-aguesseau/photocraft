@@ -29,7 +29,7 @@ struct Trial {
 /// The steps of `canvas::display_doc` whose preview changes only with input to the canvas itself (a drag or a box on
 /// it), which runs the canvas, or with state the canvas version already holds that a trial can't set without that
 /// input.
-const CANVAS_DRIVEN: [(&str, &str); 10] = [
+const CANVAS_DRIVEN: [(&str, &str); 11] = [
     ("frame_tool::display_doc", "a Frame tool drag or a frame's box on the canvas"),
     ("type_tool::special_mode_mask_layer", "the Type Mask being typed on the canvas (the caret)"),
     ("type_path_placement::display_doc", "the handles of type on a path, dragged on the canvas"),
@@ -43,6 +43,7 @@ const CANVAS_DRIVEN: [(&str, &str); 10] = [
         "a Content-Aware Move drag or box on the canvas; the worker's result lands with neither, and \
          `cam_preview`'s own test sees it change the version",
     ),
+    ("assistant::display_doc", "Hold to compare, held from the Assistant panel while its button draws"),
     ("adjustment_bottom_row::display_doc", "View previous state, held from the Properties panel while its button draws"),
 ];
 

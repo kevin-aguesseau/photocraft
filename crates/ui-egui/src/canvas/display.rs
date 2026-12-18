@@ -214,6 +214,11 @@ pub(crate) fn display_doc_live(app: &mut PhotocraftApp, idx: usize, live: LivePr
     if let Some(shown) = crate::adjustment_bottom_row::display_doc(app, idx) {
         return shown;
     }
+    // The image from before the assistant's latest edit, held in its panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(shown) = crate::assistant::display_doc(app, idx) {
+        return shown;
+    }
     crate::transform_tool::follow_edits(app);
     crate::transform_tool::sharpen_type(app);
     let st = &app.session.documents()[idx];

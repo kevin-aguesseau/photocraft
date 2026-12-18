@@ -63,6 +63,7 @@ web-time = { workspace = true }
 # open window (`craft::automation::agents`: the link, the launcher's switch, the Agents page) too.
 # RAW Develop's Done moves raws marked for deletion to the system's trash (`platform-trash`).
 craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "platform-trash"] }
+photocraft-assistant = { workspace = true }
 rayon = { workspace = true }
 # Safe native UI-language APIs (Windows/macOS); no subprocess or web dependency.
 sys-locale = "=0.3.2"

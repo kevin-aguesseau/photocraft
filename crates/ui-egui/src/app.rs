@@ -86,6 +86,8 @@ impl PhotocraftApp {
             object_finder_kept: None,
             blend_preview: None,
             adjust_previous: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: crate::assistant::Assistant::default(),
             reorder_preview: None,
             reorder_preview_hit: false,
             patch_preview: None,

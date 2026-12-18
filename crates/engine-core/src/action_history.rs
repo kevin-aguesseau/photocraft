@@ -144,62 +144,123 @@ pub(crate) fn reconcile_history_removal(s: &mut Session, rows: &[u64]) {
 fn consolidate(s: &mut Session, group: &ActionHistory) {
     for before in &group.before {
         let Some(st) = s.docs.iter_mut().find(|st| st.doc.id == before.id) else { continue };
-        if st.history.was_purged_since(&before.saved.history) {
-            st.history.end_visibility_capture();
-            continue;
+        fold(st, before, &Label { row: format!("Action: {}", group.name), name: &group.name }, group.symmetry_steps.contains(&before.id));
+    }
+}
+
+/// What a folded step is called in the History panel, and its name within a snapshot's.
+struct Label<'a> {
+    row: String,
+    name: &'a str,
+}
+
+/// Replace every step of `st` since `before` with one. `symmetry_stepped`: one of them changed the
+/// painting symmetry as a state of its own.
+fn fold(st: &mut crate::DocState, before: &BeforeDocument, label: &Label, symmetry_stepped: bool) {
+    if st.history.was_purged_since(&before.saved.history) {
+        st.history.end_visibility_capture();
+        return;
+    }
+    let mut history = before.saved.history.clone();
+    // Discarded command-local rows may have been visible while a dialog was open. Their
+    // identifiers must not be allocated to a different state after consolidation.
+    history.reserve_ids_from(&st.history);
+    history.max_states = st.history.max_states;
+    history.max_bytes = st.history.max_bytes;
+    history.non_linear = st.history.non_linear;
+    // A step that changed only the symmetry (Symmetry Off from the work path) made a state of
+    // its own, which Undo takes back: the action keeps one too. A symmetry set as a tool
+    // setting made no state, and the action makes none for it.
+    let symmetry_step = symmetry_stepped && st.symmetry != before.symmetry;
+    if st.doc.as_ref() == before.doc.as_ref() && !symmetry_step {
+        *st.doc_mut() = before.doc.clone();
+        st.coalesce = before.coalesce.clone();
+        if before.clean && st.saved_revision == before.saved_revision {
+            st.saved_revision = st.revision;
         }
-        let mut history = before.saved.history.clone();
-        // Discarded command-local rows may have been visible while a dialog was open. Their
-        // identifiers must not be allocated to a different state after consolidation.
-        history.reserve_ids_from(&st.history);
-        history.max_states = st.history.max_states;
-        history.max_bytes = st.history.max_bytes;
-        history.non_linear = st.history.non_linear;
-        // A step that changed only the symmetry (Symmetry Off from the work path) made a state of
-        // its own, which Undo takes back: the action keeps one too. A symmetry set as a tool
-        // setting made no state, and the action makes none for it.
-        let symmetry_step = group.symmetry_steps.contains(&before.id) && st.symmetry != before.symmetry;
-        if st.doc.as_ref() == before.doc.as_ref() && !symmetry_step {
-            *st.doc_mut() = before.doc.clone();
-            st.coalesce = before.coalesce.clone();
-            if before.clean && st.saved_revision == before.saved_revision {
-                st.saved_revision = st.revision;
-            }
+    } else {
+        let visibility = st.history.captured_visibility().unwrap_or(st.history.current_visibility()).to_vec();
+        history.set_current_layers(before.layers.clone());
+        history.record(label.row.clone(), before.doc.clone(), st.layer_target());
+        history.add_current_visibility(&visibility);
+        st.coalesce = None;
+    }
+    history.preserve_action_clear(&st.history);
+    if let Some(source) = history.preserve_action_brush_source(&st.history) {
+        let (source, restore_on_clear_undo) = match source {
+            photocraft_ops::ActionBrushSource::Current(source) => (source, false),
+            photocraft_ops::ActionBrushSource::Cleared(source) => (source, true),
+        };
+        // The selected row will no longer exist, but the History Brush must still paint its
+        // exact pixels. Snapshots already retain source pixels without adding an Undo row.
+        let id = st.next_snapshot;
+        st.next_snapshot = id.saturating_add(1);
+        st.snapshots_mut().push(crate::history_cmds::Snapshot {
+            id,
+            name: format!("{}: {}", label.name, source.label),
+            doc: source.doc,
+            layers: source.layers,
+        });
+        if restore_on_clear_undo {
+            history.set_cleared_brush_snapshot(id);
         } else {
-            let visibility = st.history.captured_visibility().unwrap_or(st.history.current_visibility()).to_vec();
-            history.set_current_layers(before.layers.clone());
-            history.record(format!("Action: {}", group.name), before.doc.clone(), st.layer_target());
-            history.add_current_visibility(&visibility);
-            st.coalesce = None;
+            history.set_action_brush_snapshot(id);
         }
-        history.preserve_action_clear(&st.history);
-        if let Some(source) = history.preserve_action_brush_source(&st.history) {
-            let (source, restore_on_clear_undo) = match source {
-                photocraft_ops::ActionBrushSource::Current(source) => (source, false),
-                photocraft_ops::ActionBrushSource::Cleared(source) => (source, true),
-            };
-            // The selected row will no longer exist, but the History Brush must still paint its
-            // exact pixels. Snapshots already retain source pixels without adding an Undo row.
-            let id = st.next_snapshot;
-            st.next_snapshot = id.saturating_add(1);
-            st.snapshots_mut().push(crate::history_cmds::Snapshot {
-                id,
-                name: format!("{}: {}", group.name, source.label),
-                doc: source.doc,
-                layers: source.layers,
-            });
-            if restore_on_clear_undo {
-                history.set_cleared_brush_snapshot(id);
-            } else {
-                history.set_action_brush_snapshot(id);
-            }
+    }
+    before.saved.restore_rebuilt(st, history);
+    st.trim_history();
+    // The action's steps are gone: its one state keeps the symmetry they left, the state it
+    // started from the one before them, and the states the history kept their own.
+    let from = before.saved.history.row_id(before.saved.history.past_len());
+    crate::symmetry_cmds::state_made(st, from, before.symmetry.clone());
+}
+
+/// Where a document's history stood before a series of commands that run over several frames, such
+/// as one request to the assistant. [`Session::fold_history`] makes them one undo step afterwards;
+/// until then each command records its own step, so nothing is held open between frames.
+#[derive(Clone, Debug)]
+pub struct HistoryMark(BeforeDocument);
+
+impl HistoryMark {
+    /// The document it belongs to.
+    pub fn document(&self) -> DocId {
+        self.0.id
+    }
+
+    /// The document as it was.
+    pub fn before(&self) -> &Arc<Document> {
+        &self.0.doc
+    }
+}
+
+impl Session {
+    /// Remember where document `id` is now. Its next edit starts a step of its own, so it can't
+    /// join one from before the mark.
+    pub fn mark_history(&mut self, id: DocId) -> Option<HistoryMark> {
+        let st = self.docs.iter_mut().find(|st| st.doc.id == id)?;
+        let mark = HistoryMark(BeforeDocument::capture(st));
+        st.coalesce = None;
+        st.history.begin_visibility_capture(&[]);
+        Some(mark)
+    }
+
+    /// Leave the steps since `mark` as they are, such as when the person edited in between.
+    pub fn keep_history(&mut self, mark: &HistoryMark) {
+        if let Some(st) = self.docs.iter_mut().find(|st| st.doc.id == mark.0.id) {
+            st.history.end_visibility_capture();
         }
-        before.saved.restore_rebuilt(st, history);
-        st.trim_history();
-        // The action's steps are gone: its one state keeps the symmetry they left, the state it
-        // started from the one before them, and the states the history kept their own.
-        let from = before.saved.history.row_id(before.saved.history.past_len());
-        crate::symmetry_cmds::state_made(st, from, before.symmetry.clone());
+    }
+
+    /// Turn every step since `mark` into one, shown as `label`. Nothing changes when the document
+    /// is closed or an action is playing. Returns whether the document differs from the mark.
+    pub fn fold_history(&mut self, mark: &HistoryMark, label: &str) -> bool {
+        if history_policy_in_use(self) {
+            self.keep_history(mark);
+            return false;
+        }
+        let Some(st) = self.docs.iter_mut().find(|st| st.doc.id == mark.0.id) else { return false };
+        fold(st, &mark.0, &Label { row: label.to_string(), name: label }, false);
+        st.doc.as_ref() != mark.0.doc.as_ref()
     }
 }
 
@@ -505,5 +566,32 @@ mod tests {
             assert_eq!(s.active().unwrap().history.entries(), rows);
             finish_document_history(&mut s);
         }
+    }
+
+    #[test]
+    fn marked_commands_fold_into_one_step_that_undo_takes_back() {
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width":4,"height":4})).unwrap();
+        s.execute("layer.renameLayer", json!({"name":"Mine"})).unwrap();
+        let (id, rows) = (s.active().unwrap().doc.id, s.active().unwrap().history.entries().len());
+        let before = s.active().unwrap().doc.clone();
+        let mark = s.mark_history(id).unwrap();
+        s.execute("layer.new.layer", json!({"name":"One"})).unwrap();
+        s.execute("layer.renameLayer", json!({"name":"Two"})).unwrap();
+        assert!(s.fold_history(&mark, "Assistant: tidy"));
+        let after = s.active().unwrap().doc.clone();
+        assert_eq!(s.active().unwrap().history.entries().len(), rows + 1);
+        assert_eq!(s.active().unwrap().history.undo_label(), Some("Assistant: tidy"));
+        assert!(s.undo());
+        assert_eq!(s.active().unwrap().doc.as_ref(), before.as_ref());
+        assert!(s.redo());
+        assert_eq!(s.active().unwrap().doc.as_ref(), after.as_ref());
+
+        // Commands that ended where they began leave no step.
+        let mark = s.mark_history(id).unwrap();
+        s.execute("layer.renameLayer", json!({"name":"Three"})).unwrap();
+        s.undo();
+        assert!(!s.fold_history(&mark, "Assistant: nothing"));
+        assert_eq!(s.active().unwrap().history.entries().len(), rows + 1);
     }
 }

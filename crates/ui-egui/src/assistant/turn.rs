@@ -1,0 +1,335 @@
+//! Starting a turn, running its requests each frame, and ending it.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+
+use craft::automation::control::Reply;
+use craft::automation::screenshot::settle_ms;
+use craft::ui::runtime::access::{Politeness, announce};
+use photocraft_assistant::keychain::{self, Keychain};
+use photocraft_assistant::{ApiError, Event, HttpTransport, Memory, Model, Outcome, Turn, run_turn, store, suggest};
+use photocraft_doc::{DocId, Document};
+use photocraft_engine::HistoryMark;
+use serde_json::Value;
+
+use super::edits::LastEdit;
+use super::host::{Line, News};
+use super::message::{Chip, Message, Role};
+use super::{choices, choose};
+use crate::PhotocraftApp;
+
+/// Longest request shown in the History panel, in characters.
+const LABEL: usize = 40;
+
+pub(super) struct Running {
+    news: Receiver<News>,
+    pub cancel: Arc<AtomicBool>,
+    document: DocId,
+    /// Where the document's history stood.
+    mark: HistoryMark,
+    /// The document's revision after the turn's latest step: any other means the person edited too.
+    revision: u64,
+    edited_meanwhile: bool,
+    /// The background job the latest step waits for.
+    pub job: Option<u64>,
+    model: Model,
+    request: String,
+    show_me: bool,
+}
+
+/// What the worker hands back.
+pub(super) struct Finished {
+    outcome: Outcome,
+    history: Vec<Value>,
+    memory: Memory,
+}
+
+/// Send the draft. The first time, ask whether messages and previews may go to OpenAI.
+pub(crate) fn send(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let text = app.assistant.draft.trim().to_string();
+    if text.is_empty() || app.assistant.running() || app.session.active().is_none() {
+        return;
+    }
+    if !choices(app).agreed {
+        app.assistant.asking_consent = true;
+        return;
+    }
+    app.assistant.draft.clear();
+    start(app, ctx, text);
+}
+
+/// The person agreed to send, or not.
+pub(crate) fn agree(app: &mut PhotocraftApp, ctx: &egui::Context, yes: bool) {
+    app.assistant.asking_consent = false;
+    if yes {
+        choose(app, |c| c.agreed = true);
+        send(app, ctx);
+    }
+}
+
+fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String) {
+    // What is being typed on the canvas belongs to the person's own step.
+    if app.ui.text_edit.is_some() {
+        crate::type_tool::commit(app);
+    }
+    let Some((document, name)) = app.session.active().map(|st| (st.doc.id, st.doc.name.clone())) else { return };
+    let Some(mark) = app.session.mark_history(document) else { return };
+    let revision = app.session.active().map_or(0, |st| st.revision);
+    let model = photocraft_assistant::model(&choices(app).model);
+    let a = &mut app.assistant;
+    a.view = super::View::Chat;
+    a.last = None;
+    a.document.get_or_insert(name);
+    a.conversation.get_or_insert_with(|| (store::new_id(), store::now_ms()));
+    a.messages.push(Message::new(Role::User, &text));
+    a.messages.push(Message::new(Role::Assistant, ""));
+
+    let (news, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let line = Line { news, requests: a.requests.clone(), cancel: Arc::clone(&cancel), ctx: ctx.clone() };
+    let job = Job {
+        // A stand-in for the Keychain stays on this thread; the Keychain itself may ask the person, so it is read on
+        // the worker.
+        key: a.secrets.as_deref().map(keychain::api_key),
+        endpoint: a.endpoint.clone(),
+        model: model.id,
+        show_me: a.show_me,
+        text: text.clone(),
+        history: std::mem::take(&mut a.history),
+        memory: a.memory.remove(&document).unwrap_or_default(),
+    };
+    let show_me = a.show_me;
+    let spawned = std::thread::Builder::new().name("assistant".into()).spawn(move || job.run(line));
+    if let Err(e) = spawned {
+        app.session.keep_history(&mark);
+        app.assistant.messages.push(Message::new(Role::Note { error: true }, format!("{} {e}", tl!("The assistant couldn't start:"))));
+        return;
+    }
+    app.assistant.running = Some(Running { news: rx, cancel, document, mark, revision, edited_meanwhile: false, job: None, model, request: text, show_me });
+}
+
+/// What the worker runs.
+struct Job {
+    key: Option<Result<Option<String>, String>>,
+    endpoint: Option<String>,
+    model: &'static str,
+    show_me: bool,
+    text: String,
+    history: Vec<Value>,
+    memory: Memory,
+}
+
+impl Job {
+    fn run(mut self, line: Line) {
+        let outcome = match self.transport() {
+            Ok(mut transport) => run_turn(Turn {
+                transport: &mut transport,
+                host: &mut line.clone(),
+                hooks: &mut line.clone(),
+                model: self.model,
+                show_me: self.show_me,
+                text: &self.text,
+                history: &mut self.history,
+                memory: &mut self.memory,
+            }),
+            Err(e) => Outcome { error: Some(e), ..Outcome::default() },
+        };
+        // The app is gone when this fails.
+        let _ = line.tell(News::Done(Box::new(Finished { outcome, history: self.history, memory: self.memory })));
+    }
+
+    fn transport(&mut self) -> Result<HttpTransport, ApiError> {
+        let key = self.key.take().unwrap_or_else(|| keychain::api_key(&Keychain::default()));
+        let key = key.map_err(ApiError::Network)?.ok_or(ApiError::NoKey)?;
+        match &self.endpoint {
+            Some(e) => HttpTransport::with_endpoint(e, key),
+            None => HttpTransport::new(key),
+        }
+    }
+}
+
+/// Every frame: run the steps the worker asked for and take in its news.
+pub(crate) fn drain(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    forget_undone_layers(app);
+    if !app.assistant.running() {
+        return;
+    }
+    note_own_edits(app);
+    // News first: the worker tells what it starts before it asks for the step.
+    while let Some(news) = app.assistant.running.as_ref().and_then(|r| r.news.try_recv().ok()) {
+        app.assistant.changes += 1;
+        take(app, ctx, news);
+    }
+    run_requests(app, ctx);
+}
+
+/// Run the queued steps on the turn's document, behind the assistant's own gate.
+fn run_requests(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some(mut channel) = app.assistant.channel.take() else { return };
+    let settle = settle_ms(ctx.global_style().animation_time);
+    while let Some(request) = channel.next_request() {
+        let reply = match blocked(app) {
+            Some(why) => Reply::from_result(Err(why.to_string())),
+            None => {
+                let outside = app.services.automation_authorize.replace(super::gate);
+                let reply = crate::control::handle(app, ctx, &request);
+                app.services.automation_authorize = outside;
+                reply
+            }
+        };
+        if let Some(running) = &mut app.assistant.running {
+            running.job = if let Reply::AfterJob(job) = &reply { Some(*job) } else { None };
+        }
+        follow(app);
+        channel.settle(request, reply, app.document_identity(), settle);
+    }
+    app.assistant.channel = Some(channel);
+}
+
+/// Why a step can't run now.
+fn blocked(app: &PhotocraftApp) -> Option<&'static str> {
+    let running = app.assistant.running.as_ref()?;
+    if running.cancel.load(Ordering::Relaxed) {
+        return Some("stopped by the person");
+    }
+    let active = app.session.active().map(|st| st.doc.id);
+    (active != Some(running.document)).then_some("the person switched to another document; tell them to go back to it and ask again")
+}
+
+/// The document's revision is the turn's own from here.
+fn follow(app: &mut PhotocraftApp) {
+    let Some(running) = &mut app.assistant.running else { return };
+    if let Some(st) = app.session.documents().iter().find(|st| st.doc.id == running.document) {
+        running.revision = st.revision;
+    }
+}
+
+/// Whether the person edited the document since the turn's latest step. A job's result is the turn's.
+fn note_own_edits(app: &mut PhotocraftApp) {
+    let Some(running) = &mut app.assistant.running else { return };
+    if running.job.is_none()
+        && let Some(st) = app.session.documents().iter().find(|st| st.doc.id == running.document)
+        && st.revision != running.revision
+    {
+        running.edited_meanwhile = true;
+        running.revision = st.revision;
+    }
+}
+
+/// Job `job` ended: `reply` answers the step that waits for it.
+pub(crate) fn job_ended(app: &mut PhotocraftApp, job: u64, reply: &Value) {
+    if app.assistant.running.as_ref().is_none_or(|r| r.job != Some(job)) {
+        return;
+    }
+    follow(app);
+    if let Some(running) = &mut app.assistant.running {
+        running.job = None;
+    }
+    if let Some(channel) = app.assistant.channel.as_mut() {
+        channel.job_finished(job, reply);
+    }
+}
+
+fn take(app: &mut PhotocraftApp, ctx: &egui::Context, news: News) {
+    match news {
+        News::Event(event) => show(app, event),
+        News::Question(question) => {
+            announce(ctx, tl!("The assistant has a question."), Politeness::Assertive);
+            app.assistant.question = Some(question);
+        }
+        News::Document(reply) => {
+            // The worker stopped waiting when this fails.
+            let _ = reply.send(document(app));
+        }
+        News::Done(finished) => finish(app, ctx, *finished),
+    }
+}
+
+fn document(app: &PhotocraftApp) -> Result<Arc<Document>, String> {
+    match blocked(app) {
+        Some(why) => Err(why.to_string()),
+        None => app.session.active().map(|st| st.doc.clone()).ok_or_else(|| "no document is open".to_string()),
+    }
+}
+
+fn show(app: &mut PhotocraftApp, event: Event) {
+    let Some(reply) = app.assistant.reply() else { return };
+    match event {
+        Event::Text(text) => reply.text.push_str(&text),
+        Event::Tool { name, detail } => {
+            // What it says after using tools starts a paragraph of its own.
+            if !reply.text.is_empty() && !reply.text.ends_with('\n') {
+                reply.text.push_str("\n\n");
+            }
+            reply.chips.push(Chip { tool: name, detail, ..Chip::default() });
+        }
+        Event::ToolDone { error } => {
+            if let Some(chip) = reply.chips.last_mut() {
+                (chip.error, chip.done) = (error, true);
+            }
+        }
+    }
+}
+
+fn finish(app: &mut PhotocraftApp, ctx: &egui::Context, finished: Finished) {
+    let Some(running) = app.assistant.running.take() else { return };
+    let Finished { outcome, history, memory } = finished;
+    let spent = photocraft_assistant::cost(&running.model, &outcome.usage);
+    let a = &mut app.assistant;
+    a.question = None;
+    a.history = history;
+    a.memory.insert(running.document, memory);
+    a.spent += spent;
+    if let Some(reply) = a.reply() {
+        let (text, suggestions) = suggest::split(&reply.text);
+        reply.text = text.replace("**", "").trim().to_string();
+        reply.suggestions = suggestions;
+        reply.cost = (outcome.rounds > 0 && spent > 0.0).then(|| (running.model.label.to_string(), spent));
+        for chip in &mut reply.chips {
+            chip.done = true;
+        }
+        announce(ctx, reply.text.as_str(), Politeness::Polite);
+    }
+    if let Some(error) = &outcome.error {
+        let stopped = *error == ApiError::Cancelled;
+        if matches!(error, ApiError::NoKey | ApiError::Auth) {
+            a.key_open = true;
+        }
+        let text = if stopped { tl!("Stopped.").to_string() } else { error.to_string() };
+        a.messages.push(Message::new(Role::Note { error: !stopped }, text));
+    } else if outcome.capped {
+        a.messages.push(Message::new(Role::Note { error: false }, tl!("This took more steps than one request may. Say “go on” to continue.")));
+    }
+    a.messages.retain(|m| m.role != Role::Assistant || !m.text.is_empty() || !m.chips.is_empty());
+    settle_history(app, running, &outcome);
+    super::save(app);
+}
+
+/// Make the turn's steps one, unless the person's own are among them.
+fn settle_history(app: &mut PhotocraftApp, running: Running, outcome: &Outcome) {
+    if running.edited_meanwhile || running.show_me {
+        app.session.keep_history(&running.mark);
+        if outcome.edits > 0 {
+            let note = tl!("You edited the image while I was working, so each change is a step of its own in History.");
+            app.assistant.messages.push(Message::new(Role::Note { error: false }, note));
+        }
+        return;
+    }
+    let mut request: String = running.request.lines().next().unwrap_or_default().chars().take(LABEL).collect();
+    if request.len() < running.request.len() {
+        request.push('…');
+    }
+    let label = format!("{} {request}", tl!("Assistant:"));
+    if app.session.fold_history(&running.mark, &label) {
+        app.assistant.last = LastEdit::new(app, running.mark, label, &outcome.faders);
+    }
+}
+
+/// A layer the assistant made and the person took back with Undo is no longer its own: a layer they add later may get
+/// the same id, and deleting theirs has to ask.
+fn forget_undone_layers(app: &mut PhotocraftApp) {
+    let Some(st) = app.session.active() else { return };
+    let Some(memory) = app.assistant.memory.get_mut(&st.doc.id) else { return };
+    memory.ours.retain(|id| st.doc.layer(photocraft_doc::LayerId(*id)).is_some());
+}

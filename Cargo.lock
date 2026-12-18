@@ -6863,6 +6863,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "photocraft-assistant"
+version = "0.24.6"
+dependencies = [
+ "log",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "photocraft-automation"
 version = "0.24.6"
 dependencies = [
@@ -7356,6 +7365,7 @@ dependencies = [
  "egui_kittest",
  "log",
  "photocraft-algo",
+ "photocraft-assistant",
  "photocraft-color",
  "photocraft-compose",
  "photocraft-doc",

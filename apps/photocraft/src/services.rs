@@ -1162,6 +1162,7 @@ pub fn native(
             Some(photocraft_ui_egui::FileStamp { len: meta.len(), modified: meta.modified().ok() })
         })),
         same_file: Some(Box::new(|a: &str, b: &str| same_entry(Path::new(a), Path::new(b), same_file))),
+        settings_dir: config_dir(),
         automation_read: automation.read,
         automation_import: Some(import_native),
         automation_write: automation.write,

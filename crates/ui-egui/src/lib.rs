@@ -24,6 +24,8 @@ macro_rules! tl {
         $crate::i18n::t($s)
     };
 }
+#[cfg(not(target_arch = "wasm32"))]
+mod assistant;
 mod brush_mode_menu;
 pub mod canvas;
 mod channel_titles;
@@ -417,6 +419,9 @@ pub struct PhotocraftApp {
     pub(crate) blend_preview: Option<blend_preview::BlendPreview>,
     /// An adjustment layer's Properties: the settings found and View previous state (`adjustment_bottom_row`).
     pub(crate) adjust_previous: Option<adjustment_bottom_row::PreviousState>,
+    /// The Assistant panel's conversation and the turn it runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) assistant: assistant::Assistant,
     /// Layers panel drag: temporary reordered document displayed until mouse release.
     pub(crate) reorder_preview: Option<layers_panel_ui::ReorderPreview>,
     /// Whether the currently dragged layer is over a valid destination this frame.
