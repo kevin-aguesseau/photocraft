@@ -1281,11 +1281,11 @@ pub fn working_bytes(params: &FilterParams, area: Rect, bounds: Rect, channels: 
     let threads = rayon::current_num_threads().max(1) as u64;
     #[cfg(target_arch = "wasm32")]
     let threads = 1u64;
-    if matches!(params, FilterParams::HighPass { .. })
-        && let Some(boxes) = blur::box_widths(params)
-    {
-        // Wide High Pass streams bands. Charge the intermediate band, strip writeback and
-        // worker line buffers, including repeated edges, instead of halo-expanded square tiles.
+    if let Some(boxes) = blur::box_widths(params) {
+        // Every blur run as box passes streams bands ([`apply_box_blur`]). Charge the intermediate
+        // band, strip writeback and worker line buffers, including repeated edges, instead of
+        // halo-expanded square tiles: those grow with the radius squared on every worker, which
+        // refused a large Gaussian Blur on a many-core machine with plenty of memory free.
         let (w, h) = (u64::from(area.width()), u64::from(area.height()));
         let margin = boxes.iter().map(|width| (width / 2 * 2) as u64).sum::<u64>();
         let strip = blur::STRIP as u64;

@@ -67,12 +67,13 @@ fn radius_filter_admission_counts_no_more_workers_than_tiles() {
     assert_eq!(working_bytes(&one, small, small, 4), single);
 }
 
-/// Every radius filter but Shape Blur keeps three tile-sized float buffers per worker beside its
-/// source window (output plus intermediate passes), and no Shape Blur terms (#11493).
+/// Every radius filter run in tiles but Shape Blur keeps three tile-sized float buffers per worker
+/// beside its source window (output plus intermediate passes), and no Shape Blur terms (#11493).
 #[test]
 fn radius_filter_admission_counts_three_tile_buffers() {
     let area = Rect::new(0, 0, 6000, 4000);
-    let blur = FilterParams::GaussianBlur { radius: 10.0 };
+    let blur = FilterParams::GaussianBlur { radius: 4.0 };
+    assert!(blur::box_widths(&blur).is_none(), "the sample runs in tiles, not as box passes");
     let Halo::Radius(reach) = blur.halo_for(area) else { panic!("Gaussian Blur has a radius halo") };
     let tile = auto_tile(&blur, area) as u64;
     let tiles = 6000u64.div_ceil(tile) * 4000u64.div_ceil(tile);
@@ -80,6 +81,21 @@ fn radius_filter_admission_counts_three_tile_buffers() {
     let window = tile + 2 * reach as u64;
     let windows = (area.size().area() * 16).min(RESULT_BUDGET as u64) * 3 + (window * window + 3 * tile * tile) * 16 * workers;
     assert_eq!(working_bytes(&blur, area, area, 4), windows);
+}
+
+/// A blur run as box passes reads its wide margin once, not around every worker's tile, so the
+/// largest radius on a large photo fits the default 8 GiB ceiling on a many-core machine. It was
+/// charged a halo-expanded tile per worker and refused before it started.
+#[test]
+fn wide_blurs_on_large_photos_are_admitted_on_many_cores() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(32).build().expect("thread pool");
+    let canvas = Rect::new(0, 0, 8000, 6000);
+    for blur in [FilterParams::GaussianBlur { radius: 1000.0 }, FilterParams::BoxBlur { radius: 999.0 }] {
+        let area = output_area(&blur, canvas, canvas, None);
+        let estimate = pool.install(|| working_bytes_in(&blur, area, canvas, 4, canvas));
+        assert!(estimate < 4 << 30, "{blur:?}: {estimate}");
+        assert!(estimate > RESULT_BUDGET as u64, "{blur:?}: the band it holds is charged: {estimate}");
+    }
 }
 
 /// Issue #11493: Shape Blur radius 500 on 6000 x 4000 peaked at 5.37 GB on a 32-thread machine
