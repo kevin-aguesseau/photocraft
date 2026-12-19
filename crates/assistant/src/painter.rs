@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::{Value, json};
 
 use crate::openai::{ApiError, HttpTransport};
+use crate::toolbox::Picture;
 
 /// USD per million tokens: text in, picture in, picture out. The same for both models.
 const PRICE: (f64, f64, f64) = (5.0, 8.0, 30.0);
@@ -59,6 +60,11 @@ pub struct Order {
     pub image: Option<String>,
     /// Transparent where `image` may change, a base64 PNG of its size.
     pub mask: Option<String>,
+    /// What the person drew over `image`, a base64 PNG of its size, transparent elsewhere. The API
+    /// takes this or a mask, not both.
+    pub markup: Option<String>,
+    /// Pictures to take something from; they come after `image`.
+    pub references: Vec<Picture>,
     pub size: (u32, u32),
     pub quality: Quality,
     /// How much the model plans first: "low" keeps closest to the picture it is given.
@@ -93,10 +99,16 @@ pub fn request(order: &Order) -> (&'static str, Value) {
         "background": if order.transparent { "transparent" } else { "opaque" },
     });
     let png = |data: &str| json!({"image_url": format!("data:image/png;base64,{data}")});
-    let Some(image) = &order.image else { return ("images/generations", body) };
-    body["images"] = json!([png(image)]);
+    let mut images: Vec<Value> = order.image.iter().map(|i| png(i)).collect();
+    images.extend(order.references.iter().map(|r| json!({"image_url": format!("data:{};base64,{}", r.mime, r.data)})));
+    if images.is_empty() {
+        return ("images/generations", body);
+    }
+    body["images"] = json!(images);
     body["store"] = json!(false);
-    if let Some(mask) = &order.mask {
+    if let Some(markup) = &order.markup {
+        body["markup"] = png(markup);
+    } else if let Some(mask) = &order.mask {
         body["mask"] = png(mask);
     }
     ("images/edits", body)
@@ -142,6 +154,8 @@ mod tests {
             prompt: "a boat".into(),
             image: Some("SU1H".into()),
             mask: Some("TUFTSw==".into()),
+            markup: None,
+            references: Vec::new(),
             size: (1536, 1024),
             quality: Quality::Best,
             complexity: "low",
@@ -158,6 +172,18 @@ mod tests {
         let (path, body) = request(&Order { image: None, mask: None, transparent: true, ..order() });
         assert_eq!((path, &body["background"]), ("images/generations", &json!("transparent")));
         assert!(body.get("images").is_none() && body.get("mask").is_none());
+    }
+
+    #[test]
+    fn references_follow_the_picture_and_marks_go_without_a_mask() {
+        let sofa = Picture { data: "U09GQQ==".into(), mime: "image/jpeg" };
+        let (_, body) = request(&Order { references: vec![sofa.clone()], markup: Some("TUFSSw==".into()), ..order() });
+        assert_eq!(body["images"][0]["image_url"], "data:image/png;base64,SU1H");
+        assert_eq!(body["images"][1]["image_url"], "data:image/jpeg;base64,U09GQQ==");
+        assert!(body["markup"].is_object() && body.get("mask").is_none(), "the API refuses both together");
+        // A new picture after a reference is an edit to the API, and is not kept either.
+        let (path, body) = request(&Order { image: None, mask: None, references: vec![sofa], ..order() });
+        assert_eq!((path, &body["store"]), ("images/edits", &json!(false)));
     }
 
     #[test]

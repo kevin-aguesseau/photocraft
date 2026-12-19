@@ -14,7 +14,7 @@
 //!   trait, so tests run without a network).
 //! - [`painter`]: the image API that makes new pixels.
 //! - [`keychain`]: the API key in the macOS Keychain.
-//! - [`store`]: past conversations. [`suggest`]: the next steps offered under a reply.
+//! - [`store`]: past conversations. [`kept`]: preferences and saved looks. [`suggest`]: the next steps offered under a reply.
 //!
 //! Native only: on wasm32 this crate is empty. See docs/assistant.md.
 
@@ -23,7 +23,9 @@
 
 pub mod agent;
 pub mod document;
+pub mod kept;
 pub mod keychain;
+pub mod marks;
 pub mod openai;
 pub mod painter;
 pub mod policy;
@@ -34,7 +36,8 @@ pub mod suggest;
 pub mod toolbox;
 pub mod tools;
 
-pub use agent::{Event, Hooks, Outcome, Turn, run_tool, run_turn};
+pub use agent::{Event, Given, Hooks, Outcome, Turn, run_tool, run_turn};
+pub use marks::{Ink, Mark};
 pub use openai::{ApiError, HttpTransport, Transport, Usage};
 pub use painter::{Painter, Quality};
 pub use policy::Ask;

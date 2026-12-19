@@ -30,6 +30,8 @@ pub(super) fn stage(doc: &Document, scene: &Scene) -> Result<(Stage, Reference),
             let mask = doc.layer(LayerId(id)).and_then(|l| l.mask.as_ref()).ok_or("that layer has no mask any more")?;
             Some(Cow::Borrowed(&mask.surface))
         }
+        Area::Around(id) => Some(Cow::Owned(super::marked::around(doc, LayerId(id))?)),
+        Area::Marked => Some(Cow::Owned(super::marked::area(doc, &scene.marks))),
         Area::Larger { .. } => Some(Cow::Owned(pixels::uncovered(doc, canvas, old.unwrap_or(canvas)).map_err(e)?)),
         Area::Whole => None,
     };
@@ -46,7 +48,10 @@ pub(super) fn stage(doc: &Document, scene: &Scene) -> Result<(Stage, Reference),
     let Prepared { image, mask, reference } = prepared;
     let reach = scene.reach / 100.0 * coverage.as_ref().and_then(|c| pixels::covered(c, canvas)).map_or(0.0, |r| f64::from(r.width().max(r.height())));
     let layer_mask = coverage.as_deref().map(|c| pixels::layer_mask(c, area, reach.clamp(0.0, MOST_REACH) as f32)).transpose().map_err(e)?;
+    let sent = [f64::from(area.x0), f64::from(area.y0), f64::from(area.width()), f64::from(area.height())];
+    let markup = (!scene.marks.is_empty()).then(|| super::picture::png(size.0, size.1, super::marked::lines(&scene.marks, sent, size))).transpose()?;
     let stage = Stage {
+        markup: markup.map(|m| STANDARD.encode(m)),
         image: STANDARD.encode(image),
         mask: mask.map(|m| STANDARD.encode(m)),
         size,

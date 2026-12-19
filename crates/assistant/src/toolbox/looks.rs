@@ -101,6 +101,25 @@ fn values(args: &Value) -> Result<Map<String, Value>, String> {
 }
 
 impl Toolbox<'_> {
+    /// Select what the person drew around; returns the last step of it, as [`selecting`] does.
+    fn marked(&mut self, mode: &str) -> Result<(&'static str, Value, bool), String> {
+        let loops: Vec<_> = self.given.marks.iter().filter(|m| m.is_loop()).map(|m| m.points.clone()).collect();
+        let around = |points: &Vec<[f64; 2]>, mode: &str| ("select.lasso", json!({"points": points, "mode": mode}), false);
+        let (last, rest) = loops.split_last().ok_or("the person drew around nothing with this message; find the place by its region instead")?;
+        if rest.is_empty() {
+            return Ok(around(last, mode));
+        }
+        if mode == "intersect" {
+            return Err("they drew around several things; combine them one way only, with replace, add or subtract".into());
+        }
+        let next = if mode == "subtract" { mode } else { "add" };
+        for (i, points) in rest.iter().enumerate() {
+            let (command, params, _) = around(points, if i == 0 { mode } else { next });
+            self.run(command, params)?;
+        }
+        Ok(around(last, next))
+    }
+
     pub(super) fn select(&mut self, args: &Value) -> Done {
         let doc = self.document()?;
         let what = args["what"].as_str().unwrap_or_default();
@@ -110,7 +129,7 @@ impl Toolbox<'_> {
             return done(json!("nothing is selected now"));
         }
         let mode = args["combine"].as_str().unwrap_or("replace");
-        let (command, params, swap) = selecting(&doc, what, mode, args)?;
+        let (command, params, swap) = if what == "marked" { self.marked(mode)? } else { selecting(&doc, what, mode, args)? };
         let result = self.run(command, params)?;
         // The selection there was is still there: it isn't what was asked for.
         if result["changed"] == false {
@@ -173,7 +192,7 @@ impl Toolbox<'_> {
     }
 
     /// A new adjustment or effect layer over the picture, limited to the selection when asked.
-    fn cover(&mut self, command: &str, params: Map<String, Value>, args: &Value) -> Result<u64, String> {
+    pub(super) fn cover(&mut self, command: &str, params: Map<String, Value>, args: &Value) -> Result<u64, String> {
         let doc = self.document()?;
         let masked = args["area"] == "selection";
         if masked && !doc.has_selection {
@@ -189,7 +208,7 @@ impl Toolbox<'_> {
             self.deselect()?;
         }
         self.run("layer.select", json!({"layer": under}))?;
-        let made = self.run(command, Value::Object(params)).and_then(|v| new_layer(&v));
+        let made = self.run(command, Value::Object(params)).and_then(|v| if v["found"] == false { Err("there is none there".into()) } else { new_layer(&v) });
         if set_aside {
             self.run("select.reselect", json!({}))?;
         }
@@ -246,24 +265,17 @@ impl Toolbox<'_> {
     /// Run `command` on the topmost picture in `area`, seeing the pictures beneath it but none of
     /// the adjustments, effects and titles above, which would otherwise be baked into the result
     /// and then apply a second time.
-    fn on_picture(&mut self, command: &str, mut params: Value, area: Option<[f64; 4]>, name: &str) -> Result<u64, String> {
+    pub(super) fn on_picture(&mut self, command: &str, mut params: Value, area: Option<[f64; 4]>, name: &str) -> Result<u64, String> {
         let doc = self.document()?;
         let found = doc.picture(area).ok_or("there is no picture there")?;
         let (picture, made) = (found.id, found.generative().is_some());
-        let over: Vec<u64> = doc.layers.iter().take_while(|l| l.id != picture).filter(|l| hides(&doc, l, picture)).map(|l| l.id).collect();
         self.run("layer.select", json!({"layer": picture}))?;
         // Nothing paints from a layer the image model made: an empty one above it stands in.
         let stand_in = if made { Some(new_layer(&self.run("layer.new.layer", json!({"name": name}))?)?) } else { None };
         params["layer"] = json!(stand_in.unwrap_or(picture));
         params["sampleAllLayers"] = json!(true);
-        if !over.is_empty() {
-            self.run("layer.setProps", json!({"layers": over, "visible": false}))?;
-        }
         let before = self.document()?.ids();
-        let result = self.run(command, params);
-        if !over.is_empty() {
-            self.run("layer.setProps", json!({"layers": over, "visible": true}))?;
-        }
+        let result = self.run_below(&doc, picture, command, params);
         let after = self.document()?;
         if let Some(id) = stand_in {
             self.host.run("layer.delete", json!({"layer": id}))?;
@@ -272,6 +284,19 @@ impl Toolbox<'_> {
         let made = after.layers.iter().find(|l| !before.contains(&l.id)).ok_or("nothing was filled")?.id;
         self.run("layer.renameLayer", json!({"layer": made, "name": name}))?;
         Ok(made)
+    }
+
+    /// Run `command` with what `doc` shows over `picture` out of the way for as long as it takes.
+    pub(super) fn run_below(&mut self, doc: &Document, picture: u64, command: &str, params: Value) -> Result<Value, String> {
+        let over: Vec<u64> = doc.layers.iter().take_while(|l| l.id != picture).filter(|l| hides(doc, l, picture)).map(|l| l.id).collect();
+        if !over.is_empty() {
+            self.run("layer.setProps", json!({"layers": over, "visible": false}))?;
+        }
+        let result = self.run(command, params);
+        if !over.is_empty() {
+            self.run("layer.setProps", json!({"layers": over, "visible": true}))?;
+        }
+        result
     }
 
     pub(super) fn remove_selected(&mut self, args: &Value) -> Done {

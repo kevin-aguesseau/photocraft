@@ -5,11 +5,15 @@
 //! automation interface takes, behind a gate of the assistant's own ([`gate`]). When a turn ends
 //! its steps become one, so a single Undo takes the whole request back.
 
+mod attach;
 mod edits;
 mod host;
+mod marked;
 mod message;
+mod opening;
 mod picture;
 mod scene;
+pub(crate) mod sketch;
 mod turn;
 
 use std::collections::HashMap;
@@ -19,21 +23,27 @@ use std::sync::mpsc::{Sender, channel};
 
 use craft::automation::control::{ControlChannel, ControlRequest};
 use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
+use photocraft_assistant::kept::{self, Kept, Shared};
 use photocraft_assistant::keychain::{self, Keychain, SecretStore};
 use photocraft_assistant::store::{self, Conversation, Store, Summary};
-use photocraft_assistant::{Ask, Memory, Quality};
+use photocraft_assistant::{Ask, Memory, Picture, Quality};
 use photocraft_doc::DocId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 
+pub(crate) use attach::{add_layer, choose_files};
 pub(crate) use edits::{LastEdit, can_compare, canvas_key, display_doc, hold_compare, last_edit, set_strength, undo};
 pub(crate) use message::{Chip, Message, Role};
+pub(crate) use opening::opening;
 pub(crate) use turn::{Direct, agree, changed, direct, drain, job_ended, send};
 
 /// The panel's id in the registry.
 pub(crate) const PANEL: &str = "assistant";
+
+/// The tool that uses a saved look.
+const USE_LOOK: &str = "use_look";
 
 /// The choices that outlive a session.
 const CHOICES: SaveKey = SaveKey::new("photocraft.assistant");
@@ -74,6 +84,15 @@ pub(crate) enum View {
     Chat,
     Recipes,
     History,
+    Settings,
+    Guide,
+}
+
+/// What waits for a second click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Sure {
+    ForgetAll,
+    DropLook(String),
 }
 
 /// Where the OpenAI key comes from.
@@ -126,6 +145,24 @@ pub(crate) struct Assistant {
     /// The conversation whose Delete waits for a second click.
     pub confirm_delete: Option<String>,
     pub store_error: Option<String>,
+    /// The person's preferences and saved looks, which a running request shares.
+    pub kept: Shared,
+    kept_loaded: bool,
+    pub kept_error: Option<String>,
+    pub preference_draft: String,
+    /// The preference being changed, as it was and as it is typed now.
+    pub rewording: Option<(String, String)>,
+    pub sure: Option<Sure>,
+    pub look_draft: String,
+    /// What became of the look saved last.
+    pub look_note: Option<String>,
+    opening: opening::Opening,
+    /// What is attached to the next message.
+    pub tray: attach::Tray,
+    /// The pictures attached in this conversation, as its messages number them.
+    pictures: Vec<Picture>,
+    /// What the person drew on the image.
+    pub sketch: sketch::Sketch,
     /// Counts what changes here without input to the panel, for its version.
     pub changes: u64,
     /// The conversation as the model gets it.
@@ -167,6 +204,18 @@ impl Default for Assistant {
             past: Vec::new(),
             confirm_delete: None,
             store_error: None,
+            kept: Shared::default(),
+            kept_loaded: false,
+            kept_error: None,
+            preference_draft: String::new(),
+            rewording: None,
+            sure: None,
+            look_draft: String::new(),
+            look_note: None,
+            opening: opening::Opening::default(),
+            tray: attach::Tray::default(),
+            pictures: Vec::new(),
+            sketch: sketch::Sketch::default(),
             changes: 0,
             history: Vec::new(),
             memory: HashMap::new(),
@@ -250,6 +299,7 @@ impl Assistant {
         self.messages.clear();
         self.history.clear();
         self.memory.clear();
+        self.pictures.clear();
         self.spent = 0.0;
         self.conversation = None;
         self.document = None;
@@ -297,6 +347,7 @@ pub(crate) fn fill(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let selected = app.session.active().is_some_and(|st| st.doc.selection.is_some());
     let name = photocraft_assistant::document::clipped(&prompt, 24);
     let (tool, args, text) = match app.assistant.fill {
+        _ if !sketch::marks(app).is_empty() => ("ai_marks", json!({"prompt": prompt, "name": name}), format!("{} {prompt}", tl!("AI Fill, where you drew:"))),
         _ if !selected => ("ai_change_picture", json!({"prompt": prompt, "name": name}), format!("{} {prompt}", tl!("AI Fill, whole image:"))),
         Fill::Remove => ("ai_remove", json!({}), tl!("AI Fill: remove what is selected").to_string()),
         how => ("ai_fill", json!({"prompt": prompt, "name": name, "replace": how == Fill::Replace}), format!("{} {prompt}", tl!("AI Fill:"))),
@@ -309,6 +360,21 @@ pub(crate) fn another(app: &mut PhotocraftApp, ctx: &egui::Context, layer: photo
     direct(app, ctx, Direct { tool: "ai_variation", args: json!({"layer": layer.0}), text: tl!("Another variation").to_string() });
 }
 
+/// Layer › AI Blend into Scene: make the selected layer belong in the picture under it.
+pub(crate) fn blend(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String> {
+    if app.assistant.running() {
+        return Err(tl!("The assistant is still working. Try again when it has finished.").to_string());
+    }
+    let layer = app.session.active().and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id)));
+    let (id, name) = layer.map(|l| (l.id, l.name.clone())).ok_or_else(|| tl!("Select a layer first.").to_string())?;
+    crate::panel_docking::show_panel(app, PANEL, Some(true))?;
+    app.assistant.view = View::Chat;
+    let text = format!("{} {name}", tl!("AI Blend into Scene:"));
+    direct(app, ctx, Direct { tool: "ai_blend", args: json!({"layer": id.0}), text });
+    changed(app, ctx);
+    Ok(())
+}
+
 /// Stop the turn. It ends after the step it is in; a background job it waits for is cancelled.
 pub(crate) fn stop(app: &mut PhotocraftApp) {
     app.assistant.answer(false);
@@ -317,6 +383,47 @@ pub(crate) fn stop(app: &mut PhotocraftApp) {
     if let Some(job) = running.job {
         // A job that can't be cancelled any more ends by itself.
         let _ = crate::jobs_ui::try_cancel(app, photocraft_engine::jobs::JobId(job));
+    }
+}
+
+// ---- preferences and looks ----
+
+/// Read the preferences and looks, once.
+pub(crate) fn find_kept(app: &mut PhotocraftApp) {
+    if !std::mem::replace(&mut app.assistant.kept_loaded, true) {
+        *kept::lock(&app.assistant.kept) = Kept::load(app.services.settings_dir.as_deref());
+    }
+}
+
+/// Use a saved look on the open document. It needs no key and sends nothing.
+pub(crate) fn use_look(app: &mut PhotocraftApp, ctx: &egui::Context, name: String) {
+    let text = format!("{} {name}", tl!("Look:"));
+    direct(app, ctx, Direct { tool: USE_LOOK, args: json!({"name": name}), text });
+}
+
+/// Save the open document's look under the typed name.
+pub(crate) fn save_look(app: &mut PhotocraftApp) {
+    find_kept(app);
+    let inspected = app.run("document.inspect", json!({}));
+    let a = &mut app.assistant;
+    (a.look_note, a.kept_error) = (None, None);
+    let saved = inspected.and_then(|v| {
+        let doc = photocraft_assistant::document::Document::parse(&v).ok_or("no document is open")?;
+        let (look, left) = kept::look_of(&doc, &a.look_draft, None)?;
+        let name = look.name.clone();
+        kept::lock(&a.kept).keep_look(look)?;
+        Ok((name, left))
+    });
+    match saved {
+        Ok((name, left)) => {
+            a.look_draft.clear();
+            let mut note = format!("{} {name}.", tl!("Saved:"));
+            if !left.is_empty() {
+                note += &format!(" {} {}.", tl!("Left out:"), left.join("; "));
+            }
+            a.look_note = Some(note);
+        }
+        Err(e) => a.kept_error = Some(e),
     }
 }
 

@@ -267,6 +267,15 @@ impl LayerMask {
     pub fn hide_all() -> Self {
         Self { surface: Surface::with_default(PixelFormat::GRAY8, &[0.0]), ..Self::reveal_all() }
     }
+    /// Whether it hides any part of its layer: a new mask that nobody painted on doesn't.
+    pub fn hides(&self) -> bool {
+        let shows = |bytes: &[u8]| bytes.iter().all(|b| *b == u8::MAX);
+        let format = self.surface.format();
+        self.enabled
+            && self.density > 0.0
+            && (self.surface.default_pixel().iter().any(|v| *v < 1.0)
+                || self.surface.tiles().any(|(_, tile)| format != PixelFormat::GRAY8 || !shows(&tile.bytes())))
+    }
     /// Effective mask value at a pixel, including density.
     pub fn value(&self, x: i32, y: i32) -> f32 {
         if !self.enabled {
@@ -1891,6 +1900,17 @@ mod tests {
         assert_eq!(d.next_layer_name("Layer"), "Layer 1");
         d.insert_above(None, Layer::raster("Layer 1", d.pixel_format()));
         assert_eq!(d.next_layer_name("Layer"), "Layer 2");
+    }
+
+    #[test]
+    fn a_mask_hides_something_only_once_it_is_painted() {
+        let mut m = LayerMask::reveal_all();
+        assert!(!m.hides());
+        m.surface.fill_rect(Rect::from_xywh(10, 10, 5, 5), &[0.5]);
+        assert!(m.hides());
+        m.surface.fill_rect(Rect::from_xywh(0, 0, 40, 40), &[1.0]);
+        assert!(!m.hides(), "painted white again");
+        assert!(LayerMask::hide_all().hides());
     }
 
     #[test]

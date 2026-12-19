@@ -28,6 +28,8 @@ pub(crate) struct Chip {
 pub(crate) struct Message {
     pub role: Role,
     pub text: String,
+    /// What went along with it: the names of attached pictures, marks on the image.
+    pub with: Option<String>,
     pub chips: Vec<Chip>,
     /// Next steps the reply ended with.
     pub suggestions: Vec<String>,
@@ -37,7 +39,7 @@ pub(crate) struct Message {
 
 impl Message {
     pub fn new(role: Role, text: impl Into<String>) -> Message {
-        Message { role, text: text.into(), chips: Vec::new(), suggestions: Vec::new(), cost: None }
+        Message { role, text: text.into(), with: None, chips: Vec::new(), suggestions: Vec::new(), cost: None }
     }
 
     pub fn to_json(&self) -> Value {
@@ -48,7 +50,7 @@ impl Message {
             Role::Note { error: false } => "note",
         };
         let chips: Vec<Value> = self.chips.iter().map(|c| json!({"tool": c.tool, "detail": c.detail, "error": c.error})).collect();
-        json!({"role": role, "text": self.text, "chips": chips, "suggestions": self.suggestions, "cost": self.cost})
+        json!({"role": role, "text": self.text, "with": self.with, "chips": chips, "suggestions": self.suggestions, "cost": self.cost})
     }
 
     /// From a saved conversation. What can't be read is left out.
@@ -65,6 +67,7 @@ impl Message {
         Some(Message {
             role,
             text: text(&v["text"]).unwrap_or_default(),
+            with: text(&v["with"]),
             chips: rows(&v["chips"])
                 .iter()
                 .filter_map(|c| Some(Chip { tool: text(&c["tool"])?, detail: text(&c["detail"]), error: text(&c["error"]), done: true }))

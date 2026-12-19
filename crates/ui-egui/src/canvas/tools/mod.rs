@@ -649,6 +649,17 @@ pub(crate) struct BodyShown {
     type_snap: Option<Snap>,
 }
 
+/// The Assistant's pencil while the person draws what they mean; it stands in for the selected tool as a dialog's pick does.
+fn sketch_tool<'a>(scope: &'a ToolScope<'a>, host: CanvasHost) -> Option<FamilyTool<'a>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::assistant::sketch::tool(scope, host);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (scope, host);
+        None
+    }
+}
+
 /// Borrows a family tool as the host's `dyn`.
 fn dynamic<'x>(tool: &'x mut FamilyTool<'_>) -> DynTool<'x> {
     &mut **tool
@@ -744,7 +755,7 @@ fn with_rig<R>(
         let began = in_gesture.then_some(*gesture_pick);
         let may = |pick: GesturePick| began.is_none_or(|began| began == pick);
         let dialog_picked = may(GesturePick::Dialog)
-            && dialog::dialog_tool(&scope, dialog, host).is_some_and(|picked| {
+            && dialog::dialog_tool(&scope, dialog, host).or_else(|| sketch_tool(&scope, host)).is_some_and(|picked| {
                 boxed = Some(picked);
                 true
             });

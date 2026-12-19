@@ -1,5 +1,6 @@
 //! The conversation.
 
+use craft::behavior::IconId;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Pad, Props as _, Scroll, Show as _, ShowContainer as _};
@@ -9,24 +10,31 @@ use craft::ui::primitives::HAlign;
 use craft::ui::style::{SurfaceKind, Variant};
 use photocraft_assistant::suggest;
 
-use super::{ask, can_ask, recipes, starters};
+use super::{ask, can_ask, recipes};
 use crate::PhotocraftApp;
-use crate::assistant::{Chip, Message, Role};
+use crate::assistant::{self, Chip, Message, Role, View};
 
 pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let running = app.assistant.running();
     let enabled = can_ask(app);
     let mut picked = None;
+    let mut guide = false;
+    let ideas = if app.assistant.messages.is_empty() { assistant::opening(app, ui.ctx()) } else { Vec::new() };
     Stack::new().fill().scroll(Scroll::vertical().anchored_end()).label(tl!("Conversation")).show(ui, |ui, _| {
         let messages = &app.assistant.messages;
         if messages.is_empty() {
-            picked = picked.take().or_else(|| welcome(ui, enabled));
+            picked = picked.take().or_else(|| welcome(ui, &ideas, enabled, &mut guide));
         }
         let last = messages.len().saturating_sub(1);
         for (i, message) in messages.iter().enumerate() {
             match message.role {
                 Role::User => {
-                    Stack::new().fill_width().surface(SurfaceKind::Raised).pad(Pad::Control).show(ui, |ui, _| Text::new(message.text.clone()).show(ui));
+                    Stack::new().fill_width().surface(SurfaceKind::Raised).pad(Pad::Control).show(ui, |ui, _| {
+                        Text::new(message.text.clone()).show(ui);
+                        if let Some(with) = &message.with {
+                            Text::new(with.clone()).shade(Shade::Faint).show(ui);
+                        }
+                    });
                 }
                 Role::Note { error } => {
                     let text = Text::new(message.text.clone());
@@ -46,19 +54,23 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         }
     });
+    if guide {
+        app.assistant.view = View::Guide;
+    }
     if let Some(text) = picked {
         ask(app, ui, &text);
     }
 }
 
-fn welcome(ui: &mut egui::Ui, enabled: bool) -> Option<String> {
+fn welcome(ui: &mut egui::Ui, ideas: &[&'static str], enabled: bool, guide: &mut bool) -> Option<String> {
     let mut picked = None;
     Text::new(tl!("Tell me what you'd like to change. Your original pixels stay as they are, and one Undo takes a whole request back."))
         .shade(Shade::Muted)
         .show(ui);
-    for text in starters() {
+    *guide |= Button::new(tl!("How it works")).icon(IconId::new("info")).variant(Variant::GHOST).show(ui).clicked();
+    for text in ideas {
         if suggestion(ui, text, enabled) {
-            picked = Some(text.to_string());
+            picked = Some((*text).to_string());
         }
     }
     Text::new(tl!("Recipes")).shade(Shade::Muted).show(ui);
@@ -126,6 +138,9 @@ fn tool_name(tool: &str) -> &'static str {
         "change_layer" => tl!("Changed a layer"),
         "remove_selected" => tl!("Removed the selection"),
         "heal_spots" => tl!("Healed spots"),
+        "clean_skin" => tl!("Cleaned up the skin"),
+        "relight" => tl!("Changed the light"),
+        "change_photo_text" => tl!("Changed words in the photo"),
         "cut_out" => tl!("Cut out"),
         "add_text" => tl!("Added text"),
         "change_text" => tl!("Changed text"),
@@ -143,8 +158,13 @@ fn tool_name(tool: &str) -> &'static str {
         "ai_expand" => tl!("Expanded the image"),
         "ai_change_picture" => tl!("Redrew the image"),
         "ai_new_layer" => tl!("Made a new layer"),
+        "ai_marks" => tl!("Did what you drew"),
+        "ai_blend" => tl!("Blended into the scene"),
         "ai_variation" => tl!("Changed the variation"),
         "show_plan" => tl!("Made a plan"),
+        "remember" => tl!("Remembered"),
+        "save_look" => tl!("Saved a look"),
+        "use_look" => tl!("Used a look"),
         _ => tl!("Ran a command"),
     }
 }

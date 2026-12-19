@@ -4,22 +4,26 @@
 //! pixels safe: painting on a picture the assistant didn't make happens on a copy of it, and a
 //! transform turns it into a smart object first.
 
+mod keeping;
 mod layers;
 mod layout;
 mod looks;
+mod photo;
 mod pictures;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::agent::Hooks;
+use crate::agent::{Given, Hooks};
 use crate::document::Document;
+use crate::kept::Shared;
+use crate::marks::Mark;
 use crate::painter::{Painter, Quality};
 use crate::policy;
 use crate::tools;
 
-pub use pictures::{Area, Finished, MAX_PICTURES, MAX_VARIATIONS, Scene, Stage, Work};
+pub use pictures::{Area, Finished, MAX_PICTURES, MAX_REFERENCES, MAX_VARIATIONS, Made, Scene, Source, Stage, Work};
 
 /// Longest side of the pictures the model is sent.
 pub const PREVIEW_SIDE: u32 = 1024;
@@ -63,6 +67,10 @@ pub trait Host {
     fn commands(&mut self) -> Result<Vec<CommandInfo>, String>;
     /// Render the document no larger than `max_side`.
     fn look(&mut self, view: View, max_side: u32) -> Result<Picture, String>;
+    /// Render the document with what the person drew over it.
+    fn look_marked(&mut self, marks: &[Mark], max_side: u32) -> Result<Picture, String>;
+    /// One layer cut out on its own, in enough detail for the image model to go by.
+    fn reference(&mut self, layer: u64) -> Result<Picture, String>;
     /// Ready `scene` for the image model.
     fn stage(&mut self, scene: &Scene) -> Result<Stage, String>;
     /// Ready the picture that came back for the latest stage. `joins`: what surrounds the change
@@ -89,8 +97,8 @@ impl Output {
 pub struct Memory {
     /// Layers the assistant made, which it may change and delete freely.
     pub ours: BTreeSet<u64>,
-    /// What the layers from the image model were made for.
-    pub works: BTreeMap<u64, Work>,
+    /// How the layers from the image model were made.
+    pub works: BTreeMap<u64, Made>,
 }
 
 /// Where the document was before an edit. Showing and hiding layers makes no history state, so
@@ -115,9 +123,12 @@ pub struct Toolbox<'a> {
     host: &'a mut dyn Host,
     hooks: &'a mut dyn Hooks,
     memory: &'a mut Memory,
+    kept: &'a Shared,
     painter: &'a mut dyn Painter,
     quality: Quality,
     show_me: bool,
+    /// What the person gave along with the message.
+    given: Given<'a>,
     /// Pictures made in this turn and what they cost, US dollars.
     painted: usize,
     spent: f64,
@@ -144,6 +155,7 @@ impl<'a> Toolbox<'a> {
         host: &'a mut dyn Host,
         hooks: &'a mut dyn Hooks,
         memory: &'a mut Memory,
+        kept: &'a Shared,
         painter: &'a mut dyn Painter,
         quality: Quality,
         show_me: bool,
@@ -152,9 +164,11 @@ impl<'a> Toolbox<'a> {
             host,
             hooks,
             memory,
+            kept,
             painter,
             quality,
             show_me,
+            given: Given::default(),
             painted: 0,
             spent: 0.0,
             may_paint: false,
@@ -164,6 +178,11 @@ impl<'a> Toolbox<'a> {
             selected_here: false,
             edits: 0,
         }
+    }
+
+    /// The same tools with what the person attached and drew.
+    pub fn given(self, given: Given<'a>) -> Self {
+        Toolbox { given, ..self }
     }
 
     pub fn hooks(&mut self) -> &mut dyn Hooks {
@@ -197,6 +216,8 @@ impl<'a> Toolbox<'a> {
             "select" => self.select(args),
             "undo_last" => self.undo_last(),
             "show_plan" => self.show_plan(args),
+            "remember" => self.remember(args),
+            "save_look" => self.save_look(args),
             _ => self.edit(name, args),
         }
     }
@@ -210,6 +231,10 @@ impl<'a> Toolbox<'a> {
             "change_layer" => self.change_layer(args),
             "remove_selected" => self.remove_selected(args),
             "heal_spots" => self.heal_spots(args),
+            "clean_skin" => self.clean_skin(args),
+            "relight" => self.relight(args),
+            "change_photo_text" => self.change_photo_text(args),
+            "use_look" => self.use_look(args),
             "cut_out" => self.cut_out(args),
             "add_text" => self.add_text(args),
             "change_text" => self.change_text(args),
@@ -226,6 +251,8 @@ impl<'a> Toolbox<'a> {
             "ai_expand" => self.ai_expand(args),
             "ai_change_picture" => self.ai_change_picture(args),
             "ai_new_layer" => self.ai_new_layer(args),
+            "ai_marks" => self.ai_marks(args),
+            "ai_blend" => self.ai_blend(args),
             "ai_variation" => self.ai_variation(args),
             "run_command" => self.run_command(args),
             _ => Err(format!("there is no tool named `{name}`")),
@@ -355,6 +382,11 @@ impl<'a> Toolbox<'a> {
         };
         let picture = self.host.look(view, PREVIEW_SIDE)?;
         Ok(Output { value: json!("The picture now:"), picture: Some(picture), error: None })
+    }
+
+    /// The whole picture with what the person drew on it.
+    pub(crate) fn marked_preview(&mut self) -> Option<Picture> {
+        self.host.look_marked(self.given.marks, PREVIEW_SIDE).ok()
     }
 
     /// The whole picture, for the preview that follows edits.

@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use craft::automation::control::ControlRequest;
-use photocraft_assistant::{Ask, CommandInfo, Event, Finished, Hooks, Host, Picture, Scene, Stage, View};
-use photocraft_doc::Document;
+use photocraft_assistant::{Ask, CommandInfo, Event, Finished, Hooks, Host, Mark, Picture, Scene, Stage, View};
+use photocraft_doc::{Document, LayerId};
 use photocraft_engine::generative_cmds::pixels::Reference;
 use serde_json::{Value, json};
 
@@ -90,6 +90,14 @@ impl Host for Line {
 
     fn look(&mut self, view: View, max_side: u32) -> Result<Picture, String> {
         super::picture::render(self.document()?.as_ref(), view, max_side)
+    }
+
+    fn look_marked(&mut self, marks: &[Mark], max_side: u32) -> Result<Picture, String> {
+        super::picture::marked(self.document()?.as_ref(), marks, max_side)
+    }
+
+    fn reference(&mut self, layer: u64) -> Result<Picture, String> {
+        super::picture::reference(self.document()?.as_ref(), LayerId(layer))
     }
 
     fn stage(&mut self, scene: &Scene) -> Result<Stage, String> {

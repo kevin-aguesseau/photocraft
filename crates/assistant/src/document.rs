@@ -50,6 +50,29 @@ impl Layer {
     pub fn has_mask(&self) -> bool {
         self.raw["hasMask"] == true
     }
+
+    /// A mask of either kind hides part of it. New adjustment layers have one that hides nothing.
+    pub fn is_masked(&self) -> bool {
+        self.raw["maskHides"] == true || self.raw["vectorMaskEnabled"] == true
+    }
+
+    pub fn is_clipped(&self) -> bool {
+        self.raw["clipped"] == true
+    }
+
+    pub fn blend(&self) -> &str {
+        self.raw["blend"].as_str().unwrap_or_default()
+    }
+
+    /// The kind of an adjustment layer.
+    pub fn adjustment(&self) -> Option<&str> {
+        self.raw["adjustment"]["kind"].as_str()
+    }
+
+    /// The filter command of an effect layer.
+    pub fn effect(&self) -> Option<&str> {
+        self.raw["filterLayer"]["command"].as_str()
+    }
 }
 
 /// The document.

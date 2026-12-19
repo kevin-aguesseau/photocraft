@@ -139,6 +139,7 @@ fn layer_sel(
         "blend": l.blend.label(),
         "clipped": l.clipped,
         "hasMask": l.mask.is_some(),
+        "maskHides": l.mask.as_ref().is_some_and(photocraft_doc::LayerMask::hides),
         "hasVectorMask": l.vector_mask.is_some(),
         "vectorMaskEnabled": l.vector_mask.as_ref().map(|mask| mask.enabled),
         "bounds": bounds,
@@ -161,6 +162,12 @@ fn layer_sel(
             // The same kind and parameters the adjustment commands take (`inBlack` 0..255, …),
             // not the internal model.
             v["adjustment"] = json!({"kind": crate::commands::adjustment_kind(a), "params": crate::adjust_params::to_params(a)});
+            // Which built-in table it is, as the command takes it; a table from a file has no name to make it again by.
+            if let Adjustment::ColorLookup { name, source: None, .. } = a
+                && let Some((id, _)) = craft_cms::lutfile::BUILTIN.iter().find(|(_, label)| label == name)
+            {
+                v["adjustment"]["params"]["lut"] = json!(id);
+            }
             // Kept as imported and never rendered (#6541): agents and the Layers panel can tell.
             if let Adjustment::Unsupported { psd_key, .. } = a {
                 v["adjustment"]["unsupported"] = json!(true);

@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use photocraft_assistant::agent::{KEEP_IMAGES, MAX_CHECKS, MAX_ROUNDS};
+use photocraft_assistant::kept::{Shared, lock};
 use photocraft_assistant::openai::Reply;
 use photocraft_assistant::painter::{Order, Painted};
 use photocraft_assistant::toolbox::{MAX_PICTURES, MAX_VARIATIONS};
 use photocraft_assistant::{ApiError, Ask, CommandInfo, Event, Hooks, Host, Memory, Outcome, Picture, Transport, Turn, Usage, View, run_turn};
-use photocraft_assistant::{Area, Finished, Painter, Quality, Scene as Shot, Stage, run_tool};
+use photocraft_assistant::{Area, Finished, Given, Ink, Mark, Painter, Quality, Scene as Shot, Stage, run_tool};
 use serde_json::{Value, json};
 
 /// Replies from a script, then the last one for ever.
@@ -130,6 +131,20 @@ impl Host for App {
                 let one = |x: i32, on: bool| json!({"bounds": [x, 30, 40, 60], "selected": on});
                 json!({"changed": found, "matches": if found { vec![one(0, false), one(200, true)] } else { vec![] }})
             }
+            "layer.newSkinCleanUp" if self.mode == "Grayscale" => json!({"found": false}),
+            "layer.newSkinCleanUp" => self.add("Pixel", &params),
+            "layer.newLightLayer" => self.add("Group", &params),
+            "select.letters" => {
+                self.selected = true;
+                let set = json!({"style": {"font": "Futura", "fontStyle": "Medium", "size": 40.0, "tracking": 0.0}, "left": 100.0, "middle": 200.0, "right": 300.0,
+                    "baseline": 150.0, "match": 92, "alternatives": []});
+                // One line of letters, whatever it is said to be.
+                let one_line = !params["text"].as_str().unwrap().contains('\n');
+                json!({"found": true, "center": [200.0, 130.0], "size": [200.0, 40.0], "angle": -5.0, "color": "#7a1f1a", "lines": 1,
+                    "type": if one_line { set } else { Value::Null }})
+            }
+            "edit.contentAwareFill" => self.add("Pixel", &params),
+            "type.create" => self.add("Type", &params),
             "select.deselect" => {
                 self.selected = false;
                 Value::Null
@@ -155,10 +170,19 @@ impl Host for App {
         Ok(Picture { data: format!("look{}", self.looks), mime: "image/jpeg" })
     }
 
+    fn look_marked(&mut self, marks: &[Mark], _: u32) -> Result<Picture, String> {
+        Ok(Picture { data: format!("with{}marks", marks.len()), mime: "image/jpeg" })
+    }
+
+    fn reference(&mut self, layer: u64) -> Result<Picture, String> {
+        Ok(Picture { data: format!("layer{layer}"), mime: "image/png" })
+    }
+
     fn stage(&mut self, scene: &Shot) -> Result<Stage, String> {
-        self.shots.push(*scene);
+        self.shots.push(scene.clone());
         let mask = (scene.area != Area::Whole).then(|| "mask".to_string());
-        Ok(Stage { image: "photo".into(), layer_mask: mask.clone(), mask, size: (1024, 768), area: [0, 0, 400, 300] })
+        let markup = (!scene.marks.is_empty()).then(|| "lines".to_string());
+        Ok(Stage { image: "photo".into(), layer_mask: mask.clone(), mask, markup, size: (1024, 768), area: [0, 0, 400, 300] })
     }
 
     fn finish(&mut self, picture: &str, _: bool) -> Result<Finished, String> {
@@ -206,12 +230,29 @@ struct Scene {
     memory: Memory,
     show_me: bool,
     studio: Studio,
+    kept: Shared,
+    pictures: Vec<Picture>,
+    new: usize,
+    marks: Vec<Mark>,
 }
 
 impl Scene {
     fn new(replies: Vec<Result<Reply, ApiError>>) -> Scene {
         let model = Model { replies, bodies: Vec::new() };
-        Scene { model, app: App::new(), person: Person::default(), history: Vec::new(), memory: Memory::default(), show_me: false, studio: Studio::default() }
+        let (memory, studio, kept) = (Memory::default(), Studio::default(), Shared::default());
+        Scene {
+            model,
+            app: App::new(),
+            person: Person::default(),
+            history: Vec::new(),
+            memory,
+            show_me: false,
+            studio,
+            kept,
+            pictures: Vec::new(),
+            new: 0,
+            marks: Vec::new(),
+        }
     }
 
     fn ask(&mut self, text: &str) -> Outcome {
@@ -228,8 +269,10 @@ impl Scene {
             model: "m",
             show_me: self.show_me,
             text,
+            given: Given { pictures: &self.pictures, new: self.new, marks: &self.marks },
             history: &mut self.history,
             memory: &mut self.memory,
+            kept: &self.kept,
         }
     }
 
@@ -349,6 +392,43 @@ fn things_are_selected_by_name() {
     let places = out[0].replace('\\', "");
     assert!(places.contains(r#""found":[{"at":[0.0,10.0,10.0,20.0],"selected":false}"#), "{places}");
     assert!(out[1].contains("nothing matched"), "{}", out[1]);
+}
+
+/// Skin goes straight above the photo and light above the colour changes, both under titles.
+#[test]
+fn skin_and_light_are_layers_that_can_be_dialled() {
+    let warm = ("adjust", json!({"kind": "curves", "values": {}, "name": "Warmer"}));
+    let light = ("relight", json!({"from": "left", "warmth": 60, "darken_rest": 40, "name": "Evening"}));
+    let mut s = Scene::new(vec![calls(&[warm, light, ("clean_skin", json!({}))]), says("ok")]);
+    let out = s.ask("polish it");
+    assert_eq!((out.edits, out.faders.len()), (3, 3), "{:?}", s.outputs());
+    let moved: Vec<&Value> = s.app.ran.iter().filter(|(c, _)| c == "layer.moveTo").map(|(_, p)| p).collect();
+    assert_eq!((&moved[0]["target"], &moved[0]["position"]), (&json!(2), &json!("above")), "the skin is cleaned under the colour changes");
+    let light = &s.app.ran.iter().find(|(c, _)| c == "layer.newLightLayer").unwrap().1;
+    assert_eq!((&light["angle"], &light["dim"]), (&json!(180.0), &json!(40.0)));
+
+    let mut s = Scene::new(vec![calls(&[("clean_skin", json!({})), ("relight", json!({"from": "the moon"}))]), says("ok")]);
+    s.app.mode = "Grayscale";
+    s.ask("polish it");
+    assert!(s.outputs()[0].contains("there is none there") && s.outputs()[1].contains("where the light comes"), "{:?}", s.outputs());
+}
+
+#[test]
+fn words_in_the_photo_are_set_again_where_they_were() {
+    let change = |old: &str| ("change_photo_text", json!({"region": [20, 30, 60, 30], "old_text": old, "new_text": "FLOWERS"}));
+    let mut s = Scene::new(vec![calls(&[change("BAKERY"), change("THE\nBAKERY")]), says("ok")]);
+    s.ask("make the sign say flowers");
+    let param = |command: &str| &s.app.ran.iter().find(|(c, _)| c == command).unwrap_or_else(|| panic!("{command}")).1;
+    let set = param("type.create");
+    assert_eq!(
+        (&set["font"], &set["color"], &set["x"], &set["align"], &set["text"]),
+        (&json!("Futura"), &json!("#7a1f1a"), &json!(200.0), &json!("center"), &json!("FLOWERS"))
+    );
+    assert_eq!((&param("edit.transform")["rotate"], &param("edit.transform")["reference"]), (&json!(-5.0), &json!([200.0, 130.0])));
+    assert_eq!(param("edit.contentAwareFill")["output"], "new", "the photo keeps its own letters");
+    assert!(!s.app.selected);
+    assert!(s.outputs()[1].contains("isn't what `old_text` says"), "{}", s.outputs()[1]);
+    assert_eq!(s.app.commands_run().iter().filter(|c| **c == "type.create").count(), 1);
 }
 
 #[test]
@@ -500,4 +580,94 @@ fn a_tool_run_from_the_panel_needs_no_chat_model_but_the_conversation_knows() {
     s.app.selected = false;
     let out = run_tool(s.turn("AI Fill: a boat"), tool, &args);
     assert!(out.problem.unwrap().contains("nothing is selected"));
+}
+
+#[test]
+fn a_preference_is_kept_only_with_a_yes_and_goes_with_every_later_message() {
+    let says_so = || calls(&[("remember", json!({"text": "Keep edits subtle"}))]);
+    let mut s = Scene::new(vec![says_so(), says("All right."), says_so(), says("Noted."), says("Hello.")]);
+    s.ask("keep edits subtle from now on");
+    assert_eq!(s.person.asked, [(Ask::Remember, "Keep edits subtle".to_string())]);
+    assert!(lock(&s.kept).preferences().is_empty());
+    s.person.agrees = true;
+    let out = s.ask("yes, remember it");
+    assert_eq!((out.error, out.edits), (None, 0), "the image is as it was");
+    assert_eq!(lock(&s.kept).preferences(), ["Keep edits subtle"]);
+    assert!(!s.model.bodies[0].to_string().contains("asked you to remember"));
+    s.ask("hi");
+    let last = s.model.bodies.last().unwrap();
+    assert!(last.to_string().contains("asked you to remember"), "{last}");
+}
+
+fn attached(name: &str) -> Picture {
+    Picture { data: name.into(), mime: "image/jpeg" }
+}
+
+#[test]
+fn an_attached_picture_reaches_the_picture_made_and_its_variations() {
+    let boat = || ("ai_fill", json!({"prompt": "the boat in picture 2", "name": "Boat", "references": ["picture 2", 3]}));
+    let again = ("ai_variation", json!({"layer": 11}));
+    let mut s = Scene::new(vec![calls(&[boat()]), calls(&[again]), says("ok"), says("ok"), calls(&[boat()]), says("ok")]);
+    (s.person.agrees, s.app.selected) = (true, true);
+    (s.pictures, s.new) = (vec![attached("sofa"), attached("boat")], 2);
+    s.ask("put this boat there");
+    for order in &s.studio.orders {
+        let given: Vec<&str> = order.references.iter().map(|p| p.data.as_str()).collect();
+        assert_eq!(given, ["boat", "layer3"]);
+        assert!(order.prompt.contains("image 2 is \"picture 2\"") && order.prompt.contains("image 3 is the layer \"Title\""), "{}", order.prompt);
+    }
+    assert_eq!(s.studio.orders.len(), 2);
+
+    // The model sees a picture with the message it came with, and the document again and again meanwhile.
+    let sent = |s: &Scene, i: usize| s.model.bodies[i].to_string();
+    assert!(sent(&s, 2).contains("base64,sofa") && sent(&s, 2).contains("base64,boat"));
+    s.new = 0;
+    s.ask("thanks");
+    assert!(!sent(&s, 3).contains("base64,boat") && sent(&s, 3).contains("picture 1 to picture 2"));
+
+    // A conversation opened again has none of them.
+    s.pictures.clear();
+    s.app.selected = true;
+    s.ask("and once more");
+    assert_eq!(s.studio.orders.len(), 2, "nothing was paid for");
+    assert!(s.outputs().last().unwrap().contains("attach it again"), "{:?}", s.outputs());
+}
+
+fn circle(x: f64, y: f64) -> Mark {
+    Mark { ink: Ink::Blue, points: (0..=12).map(|i| (f64::from(i) / 2.0).sin_cos()).map(|(s, c)| [x + 20.0 * c, y + 20.0 * s]).collect() }
+}
+
+#[test]
+fn what_the_person_drew_is_seen_selected_and_painted() {
+    let marked = || ("ai_marks", json!({"prompt": "a lamp in the blue circle", "name": "Lamp"}));
+    let select = ("select", json!({"what": "marked"}));
+    let mut s = Scene::new(vec![calls(&[marked(), select]), calls(&[("ai_variation", json!({"layer": 11}))]), says("ok"), calls(&[marked()]), says("ok")]);
+    s.person.agrees = true;
+    s.marks = vec![circle(100.0, 100.0), circle(300.0, 100.0), Mark { ink: Ink::Red, points: vec![[0.0, 0.0], [50.0, 50.0]] }];
+    s.ask("a lamp here");
+    let first = s.model.bodies[0].to_string();
+    assert!(first.contains("with3marks") && first.contains("<drawn>") && !first.contains("base64,look"), "{first}");
+    assert_eq!((s.app.shots[0].area, s.app.shots[0].marks.len()), (Area::Marked, 3));
+    assert_eq!((s.app.shots[1].area, s.app.shots[1].marks.len()), (Area::MaskOf(11), 3), "a variation goes by the same marks");
+    assert!(s.studio.orders.iter().all(|o| o.markup.is_some()));
+    let outlines: Vec<&Value> = s.app.ran.iter().filter(|(c, _)| c == "select.lasso").map(|(_, p)| &p["mode"]).collect();
+    assert_eq!(outlines, ["replace", "add"], "both circles, not the arrow");
+
+    s.marks.clear();
+    s.ask("and here");
+    assert_eq!(s.studio.orders.len(), 2, "without marks there is nothing to go by");
+}
+
+#[test]
+fn a_layer_is_blended_into_what_lies_under_it_and_stays() {
+    let blend = |layer: u64| ("ai_blend", json!({"layer": layer}));
+    let mut s = Scene::new(vec![calls(&[blend(5), blend(2), blend(3)]), says("ok")]);
+    s.person.agrees = true;
+    s.app.layers.insert(1, json!({"id": 5, "name": "Cup", "kind": "Smart Object", "visible": true, "bounds": [50, 50, 40, 60]}));
+    s.ask("make the cup fit in");
+    assert_eq!(s.studio.orders.len(), 1, "not the whole photo, and not the title");
+    assert_eq!((s.app.shots[0].area, s.app.shots[0].over), (Area::Around(5), Some(5)), "the title stays out of the picture sent");
+    let (_, placed) = s.app.ran.iter().find(|(c, _)| c == "layer.generative.place").unwrap();
+    assert_eq!(placed["layer"], 5);
+    assert!(s.app.layers.iter().any(|l| l["id"] == 5 && l["visible"] == true));
 }

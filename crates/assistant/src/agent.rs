@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
+use crate::kept::{Shared, lock};
+use crate::marks::{self, Mark};
 use crate::openai::{ApiError, Transport, Usage, request_body};
 use crate::painter::{Painter, Quality};
 use crate::policy::Ask;
@@ -47,6 +49,17 @@ pub trait Hooks {
     fn cancel(&self) -> Arc<AtomicBool>;
 }
 
+/// What the person gave along with the message.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Given<'a> {
+    /// The pictures attached in this conversation, "picture 1" first.
+    pub pictures: &'a [Picture],
+    /// How many of them, the last ones, came with this message.
+    pub new: usize,
+    /// What they drew over the document.
+    pub marks: &'a [Mark],
+}
+
 /// What a turn is given.
 pub struct Turn<'a> {
     pub transport: &'a mut dyn Transport,
@@ -58,8 +71,11 @@ pub struct Turn<'a> {
     /// Explain how to do it in the app and change nothing.
     pub show_me: bool,
     pub text: &'a str,
+    pub given: Given<'a>,
     pub history: &'a mut Vec<Value>,
     pub memory: &'a mut Memory,
+    /// The person's preferences and saved looks.
+    pub kept: &'a Shared,
 }
 
 /// How a turn ended. A turn that failed may still have changed the document first.
@@ -83,9 +99,9 @@ pub struct Outcome {
 /// Run one tool the person picked themselves, without asking the model. The conversation keeps a
 /// note of it, so a later message can refer to it.
 pub fn run_tool(turn: Turn, name: &str, args: &Value) -> Outcome {
-    let Turn { host, hooks, painter, quality, text, history, memory, .. } = turn;
+    let Turn { host, hooks, painter, quality, text, given, history, memory, kept, .. } = turn;
     let cancel = hooks.cancel();
-    let mut toolbox = Toolbox::new(host, hooks, memory, painter, quality, false);
+    let mut toolbox = Toolbox::new(host, hooks, memory, kept, painter, quality, false).given(given);
     let output = run_call(&mut toolbox, &json!({"name": name, "arguments": args.to_string()}));
     let mut out = Outcome { edits: toolbox.edits(), faders: toolbox.faders().to_vec(), pictures: toolbox.spent(), ..Outcome::default() };
     if cancel.load(Ordering::Relaxed) {
@@ -103,13 +119,13 @@ pub fn run_tool(turn: Turn, name: &str, args: &Value) -> Outcome {
 
 /// Run one turn. On an error before the model answered anything, `history` is left as it was.
 pub fn run_turn(turn: Turn) -> Outcome {
-    let Turn { transport, painter, quality, host, hooks, model, show_me, text, history, memory } = turn;
+    let Turn { transport, painter, quality, host, hooks, model, show_me, text, given, history, memory, kept } = turn;
     let cancel = hooks.cancel();
     let definitions = tools::definitions(show_me);
-    let instructions = prompt::instructions(show_me);
-    let mut toolbox = Toolbox::new(host, hooks, memory, painter, quality, show_me);
+    let instructions = prompt::instructions(show_me) + &lock(kept).told();
+    let mut toolbox = Toolbox::new(host, hooks, memory, kept, painter, quality, show_me).given(given);
     let start = history.len();
-    history.push(user_message(text, &mut toolbox));
+    history.push(user_message(text, given, &mut toolbox));
     prune_images(history, KEEP_IMAGES);
 
     let mut out = Outcome::default();
@@ -194,13 +210,35 @@ fn function_output(o: &Output) -> Value {
     }
 }
 
-fn user_message(text: &str, toolbox: &mut Toolbox) -> Value {
-    let (context, picture) = match toolbox.document() {
-        Ok(d) => (d.describe().to_string(), toolbox.preview()),
-        Err(_) => ("No document is open.".to_string(), None),
-    };
-    let mut content = vec![json!({"type": "input_text", "text": text}), json!({"type": "input_text", "text": format!("<document>\n{context}\n</document>")})];
-    content.extend(picture.iter().map(image_part));
+/// How the text before an attached picture starts; [`prune_images`] tells them from previews by it.
+const ATTACHED: &str = "[Attached: picture ";
+
+fn user_message(text: &str, given: Given, toolbox: &mut Toolbox) -> Value {
+    let say = |text: String| json!({"type": "input_text", "text": text});
+    let mut content = vec![say(text.to_string())];
+    match toolbox.document() {
+        Ok(d) => {
+            content.push(say(format!("<document>\n{}\n</document>", d.describe())));
+            if given.marks.is_empty() {
+                content.extend(toolbox.preview().iter().map(image_part));
+            } else {
+                let marks = marks::describe(given.marks, &d);
+                content.push(say(format!(
+                    "<drawn>\n{marks}\n</drawn>\nThe person drew these colored lines over the picture to show what they mean. They are on the preview but not in the document."
+                )));
+                content.extend(toolbox.marked_preview().iter().map(image_part));
+            }
+        }
+        Err(_) => content.push(say("<document>\nNo document is open.\n</document>".into())),
+    }
+    let earlier = given.pictures.len().saturating_sub(given.new);
+    if earlier > 0 {
+        content.push(say(format!("[Attached earlier and still usable as references: picture 1 to picture {earlier}]")));
+    }
+    for (i, picture) in given.pictures.iter().enumerate().skip(earlier) {
+        content.push(say(format!("{ATTACHED}{}. It is a separate picture, not part of the document]", i + 1)));
+        content.push(image_part(picture));
+    }
     json!({"role": "user", "content": content})
 }
 
@@ -237,26 +275,44 @@ pub fn sanitize(item: Value) -> Option<Value> {
     }
 }
 
-fn image_parts(item: &mut Value) -> Vec<&mut Value> {
+/// The images in `item`, each with whether the person attached it.
+fn image_parts(item: &mut Value) -> Vec<(bool, &mut Value)> {
     // `get_mut`, not `item["content"]`: indexing a JSON object mutably inserts a missing key as
     // null, and the API refuses a reasoning item with `content: null` (HTTP 400 in the live test)
     let key = if item["type"] == "function_call_output" { "output" } else { "content" };
     match item.get_mut(key).and_then(Value::as_array_mut) {
-        Some(a) => a.iter_mut().filter(|p| p["type"] == "input_image").collect(),
+        Some(a) => {
+            let mut attached = false;
+            let parts = a.iter_mut().map(|p| {
+                let after = std::mem::replace(&mut attached, p["text"].as_str().is_some_and(|t| t.starts_with(ATTACHED)));
+                (after, p)
+            });
+            parts.filter(|(_, p)| p["type"] == "input_image").collect()
+        }
         None => Vec::new(),
     }
 }
 
-/// Keep the newest `keep` images; older ones become a short text note.
+/// Keep the newest `keep` previews and what the person attached to their last message; other images
+/// become a short text note.
 pub fn prune_images(history: &mut [Value], keep: usize) {
     let mut seen = 0;
+    let mut last_message = true;
     for item in history.iter_mut().rev() {
-        for part in image_parts(item).into_iter().rev() {
+        let theirs = item["role"] == "user";
+        for (attached, part) in image_parts(item).into_iter().rev() {
+            if attached {
+                if !last_message {
+                    *part = json!({"type": "input_text", "text": "[shown before]"});
+                }
+                continue;
+            }
             seen += 1;
             if seen > keep {
                 *part = json!({"type": "input_text", "text": "[an earlier preview, no longer attached]"});
             }
         }
+        last_message &= !theirs;
     }
 }
 

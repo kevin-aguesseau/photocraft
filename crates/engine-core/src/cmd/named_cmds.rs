@@ -259,11 +259,10 @@ const CLOSER: f32 = 0.6;
 /// The room left around them.
 const ROOM: f32 = 0.15;
 
-/// The region of `grid` over `area`. A small thing on a big picture covers few grid cells, so the
-/// finder looks again at the part of the picture around it, for a finer edge.
-fn outline(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, grid: &[f32], names: &[&str], ctx: &JobCtx, (lo, hi): (f32, f32)) -> Result<Option<Region>> {
+/// The part of `area` around what `grid` covers, and whether looking at it alone shows more.
+fn around(area: Rect, grid: &[f32]) -> Option<(Rect, bool)> {
     let whole = Found { score: 1.0, logits: grid.to_vec() };
-    let Some((_, [x0, y0, x1, y1])) = whole.extent() else { return Ok(None) };
+    let (_, [x0, y0, x1, y1]) = whole.extent()?;
     let (w, h) = (area.width() as f32, area.height() as f32);
     let room = ROOM * ((x1 - x0) * w).max((y1 - y0) * h);
     let part = Rect::new(
@@ -274,10 +273,17 @@ fn outline(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, grid: &[f32], nam
     )
     .intersect(&area);
     let small = part.width() as f32 <= CLOSER * w && part.height() as f32 <= CLOSER * h;
-    let coarse = w.max(h) > 2.0 * GRID as f32;
+    Some((part, small && w.max(h) > 2.0 * GRID as f32))
+}
+
+/// The region of `grid` over `area`. A small thing on a big picture covers few grid cells, so the
+/// finder looks again at the part of the picture around it, for a finer edge.
+fn outline(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, grid: &[f32], names: &[&str], ctx: &JobCtx, (lo, hi): (f32, f32)) -> Result<Option<Region>> {
+    let Some((part, closer)) = around(area, grid) else { return Ok(None) };
+    let (w, h) = (area.width() as f32, area.height() as f32);
     let mut look = (area, grid.to_vec());
     let split = lo + (hi - lo) * 0.9;
-    if small && coarse {
+    if closer {
         // The first look's cells, seen from the part.
         let before = |i: usize| {
             let at = |v: usize, from: i32, len: i32, start: i32, full: f32| {
@@ -343,6 +349,36 @@ pub(crate) fn find_sky(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, ctx: 
     let found = ask(finder, &picture(smp, area), &["sky"], ctx, (0.0, 0.5))?;
     let Some(grid) = together(found.iter().flatten()) else { return Ok(None) };
     outline(finder, smp, area, &grid, &["sky"], ctx, (0.5, 1.0))
+}
+
+/// What is on skin, or taken for it, and isn't.
+const NOT_SKIN: [&str; 6] = ["eye", "eyebrow", "mouth", "beard", "hair", "glasses"];
+/// How far the room left around those reaches, in the finder's own units of certainty.
+const CLEAR: f32 = 2.0;
+
+/// The bare skin in `area`, without eyes, brows, mouths and beards.
+pub(crate) fn find_skin(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, ctx: &JobCtx, (lo, hi): (f32, f32)) -> Result<Option<Region>> {
+    let at = |t: f32| lo + (hi - lo) * t;
+    let seen = picture(smp, area);
+    let first = ask(finder, &seen, &["skin"], ctx, (lo, at(0.3)))?;
+    let Some(grid) = together(first.iter().flatten()) else { return Ok(None) };
+    let Some((part, closer)) = around(area, &grid) else { return Ok(None) };
+    let (look, seen, grid) = if closer {
+        let seen = picture(smp, part);
+        let again = ask(finder, &seen, &["skin"], ctx, (at(0.3), at(0.5)))?;
+        match together(again.iter().flatten()) {
+            Some(grid) => (part, seen, grid),
+            None => return Ok(None),
+        }
+    } else {
+        (area, seen, grid)
+    };
+    let others = ask(finder, &seen, &NOT_SKIN, ctx, (at(0.5), at(0.9)))?;
+    let skin = match together(others.iter().flatten()) {
+        Some(other) => grid.iter().zip(&other).map(|(s, o)| s.min(-o - CLEAR)).collect(),
+        None => grid,
+    };
+    ctx.stage(at(0.9), hi, "Fitting the edge", |ctl| named::region(smp, look, &skin, GRID, ctl)).map_err(|_| EngineError::Cancelled)
 }
 
 // ---------------------------------------------------------------- The command

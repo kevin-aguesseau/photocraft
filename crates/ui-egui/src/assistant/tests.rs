@@ -14,8 +14,9 @@ use photocraft_codecs::{ChannelLayout, Image, SampleType};
 use photocraft_doc::{Document, LayerContent, LayerId};
 use serde_json::{Value, json};
 
-use super::{Message, Question, Role, choose, drain, last_edit, send, set_strength, undo};
+use super::{Key, Message, Question, Role, choose, drain, kept, last_edit, save_look, send, set_strength, undo, use_look};
 use crate::PhotocraftApp;
+use crate::canvas::testing;
 
 struct Keys;
 
@@ -116,10 +117,8 @@ fn painted(body: &Value) -> Value {
 
 const YELLOW: [u8; 4] = [240, 220, 40, 255];
 
-/// A small picture: blue above, green below, a red ball in the middle.
-fn app() -> Box<PhotocraftApp> {
-    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::services::Services::default());
-    PhotocraftApp::setup_context(&app.ctx().clone(), crate::theme::AppTheme::pro());
+/// Opens a small picture: blue above, green below, a red ball in the middle.
+fn ball(app: &mut PhotocraftApp) {
     app.run("file.new", json!({"width": 240, "height": 160, "name": "ball"})).unwrap();
     app.run("edit.fill", json!({"color": "#6090d0"})).unwrap();
     app.run("select.rect", json!({"x": 0, "y": 90, "width": 240, "height": 70})).unwrap();
@@ -127,6 +126,17 @@ fn app() -> Box<PhotocraftApp> {
     app.run("select.rect", json!({"ellipse": true, "x": 95, "y": 50, "width": 50, "height": 60})).unwrap();
     app.run("edit.fill", json!({"color": "#c03020"})).unwrap();
     app.run("select.deselect", json!({})).unwrap();
+}
+
+/// The app with that picture open, ready to talk to a model.
+fn app() -> Box<PhotocraftApp> {
+    app_over(crate::services::Services::default())
+}
+
+fn app_over(services: crate::services::Services) -> Box<PhotocraftApp> {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+    PhotocraftApp::setup_context(&app.ctx().clone(), crate::theme::AppTheme::pro());
+    ball(&mut app);
     app.assistant.secrets = Some(Box::new(Keys));
     choose(&app, |c| c.agreed = true);
     app
@@ -657,4 +667,230 @@ fn the_other_tools_go_on_working_over_a_generated_layer() {
     settle(&mut app, true);
     assert_eq!(failures(&app), Vec::<String>::new());
     assert_eq!(pixels(&app, picture), own);
+}
+
+/// A sign painted into the picture says something else, in the same font, place and colour, and the
+/// picture keeps its own pixels.
+#[test]
+fn words_painted_into_the_picture_can_be_changed() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    app.run("edit.fill", json!({"color": "#e8e0d0"})).unwrap();
+    app.run("type.create", json!({"x": 300, "y": 160, "text": "Open daily", "size": 60, "align": "center", "color": "#203060", "font": "Inter"})).unwrap();
+    app.run("layer.flattenImage", json!({})).unwrap();
+    let picture = app.session.active().unwrap().active_layer.unwrap();
+    // The color is the sign's own, not the one this makes of it.
+    app.run("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+    let own = pixels(&app, picture);
+    let change = json!({"region": [10, 25, 80, 45], "old_text": "Open daily", "new_text": "Closed"});
+    say(&mut app, "it says closed now", vec![vec![("change_photo_text", change), ("relight", json!({"from": "left"}))]]);
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    let now = doc(&app);
+    let words = now.layers.iter().find_map(|l| if let LayerContent::Text(t) = &l.content { Some((l, t)) } else { None }).expect("a text layer").1;
+    assert_eq!(words.text, "Closed");
+    assert!((words.size_pt - 60.0).abs() < 3.0, "{}", words.size_pt);
+    let [red, _, blue] = words.color.to_rgb();
+    assert!(blue > red + 0.1, "still dark blue: {:?}", words.color);
+    assert_eq!(pixels(&app, picture), own);
+    let lit = looks(&app);
+    set_strength(&mut app, 0.0);
+    assert_ne!(looks(&app), lit, "Strength dials the light, which is a group");
+    // What was left of the old words, with the new ones and the light out of the way, is bare sign.
+    let layers: Vec<u64> =
+        now.layers.iter().filter(|l| l.is_group() || matches!(l.content, LayerContent::Text(_) | LayerContent::Adjustment(_))).map(|l| l.id.0).collect();
+    app.run("layer.setProps", json!({"layers": layers, "visible": false})).unwrap();
+    let blue = looks(&app).as_chunks::<4>().0.iter().filter(|p| p[0] < 0xe8 - 30).count();
+    assert_eq!(blue, 0, "nothing of the old words shows");
+}
+
+struct NoKeys;
+
+impl SecretStore for NoKeys {
+    fn get(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn set(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A look saved from one image makes another one look the same, without a key or an agreement to
+/// send anything, under its title and as one step.
+#[test]
+fn a_saved_look_goes_on_another_image_without_openai() {
+    let mut app = app();
+    app.assistant.secrets = Some(Box::new(NoKeys));
+    app.assistant.key = Key::Missing;
+    choose(&app, |c| c.agreed = false);
+    app.run("layer.newAdjustmentLayer.vibrance", json!({"temperature": 30, "name": "Warmer"})).unwrap();
+    app.run("layer.newAdjustmentLayer.curves", json!({"points": [[0, 20], [128, 150], [255, 240]], "red": [[0, 0], [255, 230]], "name": "Faded"})).unwrap();
+    app.run("layer.newAdjustmentLayer.colorLookup", json!({"lut": "tealOrange", "opacity": 0.4, "mode": "softLight", "name": "Film"})).unwrap();
+    app.run("layer.newFilterLayer.blur.gaussianBlur", json!({"radius": 2})).unwrap();
+    let graded = looks(&app);
+    app.assistant.look_draft = "Golden evening".into();
+    save_look(&mut app);
+    assert_eq!((&app.assistant.kept_error, app.assistant.look_draft.as_str()), (&None, ""));
+
+    ball(&mut app);
+    let plain = looks(&app);
+    app.run("type.create", json!({"x": 120, "y": 150, "text": " ", "size": 10})).unwrap();
+    let (before, count) = (doc(&app), steps(&app));
+    let ctx = app.ctx().clone();
+    use_look(&mut app, &ctx, "golden evening".into());
+    assert_eq!(settle(&mut app, false), Vec::<String>::new(), "nothing to ask");
+    assert_eq!(failures(&app), Vec::<String>::new());
+    let now = looks(&app);
+    let far = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(far(&now, &graded) <= 1, "{}", far(&now, &graded));
+    assert!(far(&now, &plain) > 20);
+    assert!(matches!(doc(&app).layers.last().unwrap().content, LayerContent::Text(_)), "the title stays on top");
+    assert_eq!(steps(&app), count + 1);
+    set_strength(&mut app, 0.0);
+    assert!(far(&looks(&app), &plain) <= 1, "Strength dials all of it");
+    undo(&mut app);
+    assert_eq!(doc(&app), before);
+    assert_eq!(kept::lock(&app.assistant.kept).looks().len(), 1);
+}
+
+/// Wait until what is being attached was read.
+fn read(app: &mut PhotocraftApp) {
+    let (ctx, start) = (app.ctx().clone(), Instant::now());
+    while app.assistant.tray.reading() {
+        assert!(start.elapsed() < Duration::from_secs(60), "it was never read");
+        drain(app, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The size and the first pixel of a picture as it was sent.
+fn sent_picture(part: &Value) -> (u32, u32, Vec<u8>) {
+    let (head, data) = part["image_url"].as_str().unwrap().split_once(";base64,").unwrap();
+    let format = if head == "data:image/png" { photocraft_codecs::Format::Png } else { photocraft_codecs::Format::Jpeg };
+    let img = photocraft_codecs::decode_as(format, &STANDARD.decode(data).unwrap()).unwrap();
+    (img.width(), img.height(), img.convert(ChannelLayout::Rgba, SampleType::U8).data()[..4].to_vec())
+}
+
+#[test]
+fn attached_files_and_layers_reach_openai_without_their_names() {
+    let green = Image::from_u8(60, 30, ChannelLayout::Rgba, [20, 160, 40, 255].repeat(60 * 30)).unwrap();
+    let png = photocraft_codecs::encode(&green, photocraft_codecs::Format::Png, &Default::default()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let paths = [("Holiday at home.png", &png[..]), ("notes.png", b"not a picture")].map(|(name, bytes)| {
+        std::fs::write(folder.path().join(name), bytes).unwrap();
+        folder.path().join(name)
+    });
+    let files = craft::host::ScriptedFiles::answering([craft::host::Picked::Paths(paths.to_vec())]);
+    let mut app = app_over(crate::services::Services { files: Some(Arc::new(files)), ..Default::default() });
+    super::choose_files(&mut app).unwrap();
+    app.poll_file_dialog();
+    read(&mut app);
+    assert_eq!(app.assistant.tray.pictures.len(), 1);
+    assert!(app.assistant.tray.error.as_ref().unwrap().contains("notes.png"));
+    app.run("layer.new.layer", json!({"name": "Cup"})).unwrap();
+    app.run("select.rect", json!({"x": 20, "y": 20, "width": 10, "height": 20})).unwrap();
+    app.run("edit.fill", json!({"color": "#f0f010"})).unwrap();
+    app.run("select.deselect", json!({})).unwrap();
+    super::add_layer(&mut app);
+    read(&mut app);
+
+    let spot = ("select", json!({"what": "rectangle", "region": [60, 20, 30, 50]}));
+    let calls = vec![spot, ("ai_fill", json!({"prompt": "the plant in picture 1", "name": "Plant", "references": ["picture 1", "picture 2"]}))];
+    let seen = say(&mut app, "put this plant there", vec![calls]);
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    assert!(app.assistant.tray.pictures.is_empty(), "they went with the message");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.iter().all(|b| !b.to_string().contains("Holiday")));
+    let order = seen.iter().find(|b| b["prompt"].is_string()).unwrap();
+    let (w, h, first) = sent_picture(&order["images"][1]);
+    assert!((w, h) == (60, 30) && first[1] > first[0] + 80, "{w}x{h} {first:?}");
+    let (w, h, first) = sent_picture(&order["images"][2]);
+    assert!(h > w && first[0] > 200 && first[2] < 60, "only the layer's own part: {w}x{h} {first:?}");
+}
+
+/// Draw a circle on the canvas with the pointer.
+fn draw_circle(app: &mut PhotocraftApp, [x, y]: [f64; 2], r: f64) {
+    let at = |i: i32| [x + r * (f64::from(i) * 0.4).cos(), y + r * (f64::from(i) * 0.4).sin()];
+    testing::press(app, at(0), Default::default());
+    for i in 1..16 {
+        testing::move_to(app, at(i), Default::default());
+    }
+    testing::release(app, at(16), Default::default());
+}
+
+#[test]
+fn what_is_drawn_on_the_canvas_changes_only_that_place_and_is_never_part_of_the_image() {
+    let mut app = app();
+    let (before, shown, count) = (doc(&app), canvas(&app), steps(&app));
+    super::sketch::toggle(&mut app);
+    draw_circle(&mut app, [180.0, 50.0], 20.0);
+    assert_eq!(super::sketch::marks(&app).len(), 1);
+    assert!(super::sketch::marks(&app)[0].is_loop());
+    assert!(Arc::ptr_eq(&before, &doc(&app)) && steps(&app) == count, "the document and its History are as they were");
+
+    let (address, seen) = model(vec![]);
+    app.assistant.endpoint = Some(address);
+    app.assistant.fill_draft = "a sun where I drew".into();
+    let ctx = app.ctx().clone();
+    super::fill(&mut app, &ctx);
+    assert!(!super::sketch::drawing(&app));
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    let order = seen.lock().unwrap()[0].clone();
+    assert!(order["markup"].is_object() && order["mask"].is_null());
+    let now = canvas(&app);
+    assert!(yellow(now[50 * 240 + 180]));
+    for (i, (a, b)) in shown.iter().zip(&now).enumerate() {
+        let (x, y) = ((i % 240) as f64 - 180.0, (i / 240) as f64 - 50.0);
+        assert!(a == b || x.hypot(y) < 45.0, "changed at {}, {}", i % 240, i / 240);
+    }
+    assert!(super::sketch::marks(&app).is_empty(), "they have done their work");
+}
+
+#[test]
+fn drawing_ends_when_the_person_turns_to_something_else() {
+    let mut app = app();
+    let ctx = app.ctx().clone();
+    super::sketch::toggle(&mut app);
+    draw_circle(&mut app, [100.0, 80.0], 20.0);
+    testing::key(&mut app, egui::Key::Escape, Default::default());
+    assert!(!super::sketch::drawing(&app) && super::sketch::marks(&app).len() == 1, "Escape keeps what is drawn");
+    super::sketch::toggle(&mut app);
+    app.ui.tool = crate::state::Tool::Hand;
+    drain(&mut app, &ctx);
+    assert!(!super::sketch::drawing(&app) && super::sketch::marks(&app).len() == 1);
+    app.run("image.canvasSize", json!({"width": 300, "height": 160})).unwrap();
+    drain(&mut app, &ctx);
+    assert!(super::sketch::marks(&app).is_empty(), "they no longer lie where they were drawn");
+}
+
+#[test]
+fn blending_a_layer_in_changes_it_and_a_little_around_it_and_keeps_the_layer() {
+    let mut app = app();
+    app.run("layer.new.layer", json!({"name": "Box"})).unwrap();
+    app.run("select.rect", json!({"x": 30, "y": 60, "width": 40, "height": 30})).unwrap();
+    app.run("edit.fill", json!({"color": "#f0f0f0"})).unwrap();
+    app.run("select.deselect", json!({})).unwrap();
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    let (own, shown) = (pixels(&app, layer), canvas(&app));
+    let (address, seen) = model(vec![]);
+    app.assistant.endpoint = Some(address);
+    let ctx = app.ctx().clone();
+    crate::menus::invoke(&mut app, &ctx, "layer.blendIntoScene", json!({})).unwrap();
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    assert!(seen.lock().unwrap()[0]["mask"].is_object());
+    assert_eq!(pixels(&app, layer), own);
+    let now = canvas(&app);
+    assert!(yellow(now[75 * 240 + 50]), "{:?}", now[75 * 240 + 50]);
+    for (i, (a, b)) in shown.iter().zip(&now).enumerate() {
+        let near = (10..90).contains(&(i % 240)) && (40..110).contains(&(i / 240));
+        assert!(a == b || near, "changed at {}, {}", i % 240, i / 240);
+    }
+    undo(&mut app);
+    assert_eq!(canvas(&app), shown);
 }

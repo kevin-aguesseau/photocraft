@@ -90,7 +90,7 @@ called AI Fill, AI Expand and so on.
 | Prompt to edit the whole image, no selection | Same, on its own layer | 2 |
 | Drawing on the image to direct an edit | Same. GPT-Image-2.6 accepts marks on a separate layer directly | 2 |
 | Reference pictures | Same: attach to the chat or pick a layer | 2 |
-| Blending a placed object into a scene | PhotoCraft has a menu item waiting for this, AI Blend into Scene, with no service behind it yet | 2 |
+| Blending a placed object into a scene | Same, also from the menu: Layer › AI Blend into Scene | 2 |
 | Editing one object and leaving the rest | Comes from selecting by name | 3 |
 | Remembering your preferences | A list you can read, edit and clear; it only saves what you agree to | 4 |
 | Changing text inside a photo | Match Font exists here; remove the old text, add a real type layer | 4 |
@@ -187,9 +187,8 @@ original layer's pixels are unchanged after all of them.
 
 ### Phase 2: generative editing
 
-**Status, 19 December 2026:** items 1–4, 6 and 7 are built. The check that nothing outside the mask
-changes is automatic and passes. Not yet done: judging the results on five real photos, which
-decides whether item 5 goes ahead.
+**Status, 19 December 2026:** all items are built, item 5 last. The check that nothing outside the
+mask changes is automatic and passes. Not yet done: judging the results on five real photos.
 
 1. Adapt the engine and queue from PR 10903, keeping its author's credit, onto the existing
    generative layer type.
@@ -217,6 +216,9 @@ decides whether item 5 goes ahead.
 app still works normally without the model.
 
 ### Phase 4: finish
+
+**Status, 19 December 2026:** all of it is built; see `docs/assistant.md`. The guide is in the panel
+(**How it works**).
 
 Conversation history, suggestion pills tailored to the open document, remembered preferences and
 saved looks, changing text inside a photo, skin clean-up, better relighting, and a user guide.

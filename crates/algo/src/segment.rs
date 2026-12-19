@@ -28,6 +28,7 @@
 pub mod focus;
 pub mod gmm;
 pub mod grabcut;
+pub mod letters;
 pub mod maxflow;
 pub mod named;
 pub mod quick;

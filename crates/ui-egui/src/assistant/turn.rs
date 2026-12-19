@@ -7,12 +7,17 @@ use std::sync::mpsc::{Receiver, channel};
 use craft::automation::control::Reply;
 use craft::automation::screenshot::settle_ms;
 use craft::ui::runtime::access::{Politeness, announce};
+use photocraft_assistant::kept::Shared;
 use photocraft_assistant::keychain::{self, Keychain};
-use photocraft_assistant::{ApiError, Event, HttpTransport, Memory, Model, Outcome, Quality, Turn, run_tool, run_turn, store, suggest};
+use photocraft_assistant::{
+    ApiError, Event, Given, HttpTransport, Mark, Memory, Model, Outcome, Painter, Picture, Quality, Transport, Turn, openai, painter, run_tool, run_turn,
+    store, suggest,
+};
 use photocraft_doc::{DocId, Document};
 use photocraft_engine::HistoryMark;
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use super::attach::Attached;
 use super::edits::LastEdit;
 use super::host::{Line, News};
 use super::message::{Chip, Message, Role};
@@ -39,6 +44,10 @@ pub(super) struct Running {
     /// The image model's quality, when that is all that runs.
     direct: Option<Quality>,
     show_me: bool,
+    /// What was attached to it.
+    attached: Vec<Attached>,
+    /// It was given what is drawn on the image.
+    marked: bool,
 }
 
 /// A tool the person picked in the panel: it runs without asking the chat model.
@@ -48,6 +57,33 @@ pub(crate) struct Direct {
     pub args: Value,
     /// What it is, in the person's words.
     pub text: String,
+}
+
+impl Direct {
+    /// It runs on this computer alone: no key, no agreement, no cost.
+    fn local(&self) -> bool {
+        self.tool == super::USE_LOOK
+    }
+
+    /// It works from what is attached and drawn. The others say by themselves what they need.
+    fn takes_given(&self) -> bool {
+        matches!(self.tool, "ai_fill" | "ai_marks" | "ai_change_picture")
+    }
+}
+
+/// Stands in for OpenAI where nothing is sent.
+struct Nobody;
+
+impl Transport for Nobody {
+    fn respond(&mut self, _: &Value, _: &mut dyn FnMut(&str), _: &AtomicBool) -> Result<openai::Reply, ApiError> {
+        Err(ApiError::NoKey)
+    }
+}
+
+impl Painter for Nobody {
+    fn paint(&mut self, _: &painter::Order, _: &AtomicBool) -> Result<painter::Painted, ApiError> {
+        Err(ApiError::NoKey)
+    }
 }
 
 /// What the worker hands back.
@@ -60,7 +96,7 @@ pub(super) struct Finished {
 /// Send the draft. The first time, ask whether messages and previews may go to OpenAI.
 pub(crate) fn send(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let text = app.assistant.draft.trim().to_string();
-    if text.is_empty() || app.assistant.running() || app.session.active().is_none() {
+    if text.is_empty() || app.assistant.running() || app.assistant.tray.reading() || app.session.active().is_none() {
         return;
     }
     if !choices(app).agreed {
@@ -85,14 +121,16 @@ pub(crate) fn direct(app: &mut PhotocraftApp, ctx: &egui::Context, what: Direct)
     if app.assistant.running() || app.session.active().is_none() {
         return;
     }
-    if !choices(app).agreed {
+    if !what.local() && !choices(app).agreed {
         app.assistant.waiting = Some(what);
         app.assistant.asking_consent = true;
         changed(app, ctx);
         return;
     }
-    app.assistant.fill_open = false;
-    app.assistant.fill_draft.clear();
+    if !what.local() {
+        app.assistant.fill_open = false;
+        app.assistant.fill_draft.clear();
+    }
     start(app, ctx, what.text.clone(), Some(what));
 }
 
@@ -110,23 +148,35 @@ pub(crate) fn agree(app: &mut PhotocraftApp, ctx: &egui::Context, yes: bool) {
     }
 }
 
-fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String, direct: Option<Direct>) {
+fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String, mut direct: Option<Direct>) {
     // What is being typed on the canvas belongs to the person's own step.
     if app.ui.text_edit.is_some() {
         crate::type_tool::commit(app);
     }
+    super::find_kept(app);
     let Some((document, name)) = app.session.active().map(|st| (st.doc.id, st.doc.name.clone())) else { return };
     let Some(mark) = app.session.mark_history(document) else { return };
     let revision = app.session.active().map_or(0, |st| st.revision);
     let chosen = choices(app);
     let (model, quality) = (photocraft_assistant::model(&chosen.model), chosen.quality());
     let label = history_label(&text, direct.is_some());
+    let takes = direct.as_ref().is_none_or(Direct::takes_given);
+    let marks = if takes { super::sketch::marks(app).to_vec() } else { Vec::new() };
     let a = &mut app.assistant;
+    a.sketch.stop();
+    let attached = if takes { std::mem::take(&mut a.tray.pictures) } else { Vec::new() };
+    if let Some(d) = direct.as_mut().filter(|_| !attached.is_empty()) {
+        d.args["references"] = (1..=attached.len()).map(|i| json!(format!("picture {}", a.pictures.len() + i))).collect();
+    }
+    a.pictures.extend(attached.iter().map(|p| p.picture.clone()));
+    let mut with: Vec<&str> = attached.iter().map(|p| p.name.as_str()).collect();
+    with.extend((!marks.is_empty()).then_some(tl!("what you drew")));
+    let with = (!with.is_empty()).then(|| format!("{} {}", tl!("With:"), with.join(", ")));
     a.view = super::View::Chat;
     a.last = None;
     a.document.get_or_insert(name);
     a.conversation.get_or_insert_with(|| (store::new_id(), store::now_ms()));
-    a.messages.push(Message::new(Role::User, &text));
+    a.messages.push(Message { with, ..Message::new(Role::User, &text) });
     a.messages.push(Message::new(Role::Assistant, ""));
 
     let (news, rx) = channel();
@@ -144,7 +194,12 @@ fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String, direct: Opt
         history: std::mem::take(&mut a.history),
         memory: a.memory.remove(&document).unwrap_or_default(),
         direct,
+        kept: Arc::clone(&a.kept),
+        pictures: a.pictures.clone(),
+        new: attached.len(),
+        marks,
     };
+    let marked = !job.marks.is_empty();
     let show_me = job.show_me;
     let direct = job.direct.is_some().then_some(quality);
     let spawned = std::thread::Builder::new().name("assistant".into()).spawn(move || job.run(line));
@@ -153,8 +208,12 @@ fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String, direct: Opt
         app.assistant.messages.push(Message::new(Role::Note { error: true }, format!("{} {e}", tl!("The assistant couldn't start:"))));
         return;
     }
-    app.assistant.running = Some(Running { news: rx, cancel, document, mark, revision, edited_meanwhile: false, job: None, model, label, direct, show_me });
+    app.assistant.running =
+        Some(Running { news: rx, cancel, document, mark, revision, edited_meanwhile: false, job: None, model, label, direct, show_me, attached, marked });
 }
+
+/// The chat model and the image model.
+type Models = (Box<dyn Transport>, Box<dyn Painter>);
 
 /// What the worker runs.
 struct Job {
@@ -167,23 +226,32 @@ struct Job {
     history: Vec<Value>,
     memory: Memory,
     direct: Option<Direct>,
+    kept: Shared,
+    /// The pictures attached in this conversation; the last `new` came with this message.
+    pictures: Vec<Picture>,
+    new: usize,
+    marks: Vec<Mark>,
 }
 
 impl Job {
     fn run(mut self, line: Line) {
-        let outcome = match self.transport() {
-            Ok(mut transport) => {
+        let local = self.direct.as_ref().is_some_and(Direct::local);
+        let reached = if local { Ok((Box::new(Nobody) as Box<dyn Transport>, Box::new(Nobody) as Box<dyn Painter>)) } else { self.reach() };
+        let outcome = match reached {
+            Ok((mut transport, mut painter)) => {
                 let turn = Turn {
-                    painter: &mut transport.clone(),
-                    transport: &mut transport,
+                    painter: painter.as_mut(),
+                    transport: transport.as_mut(),
                     quality: self.quality,
                     host: &mut line.clone(),
                     hooks: &mut line.clone(),
                     model: self.model,
                     show_me: self.show_me,
                     text: &self.text,
+                    given: Given { pictures: &self.pictures, new: self.new, marks: &self.marks },
                     history: &mut self.history,
                     memory: &mut self.memory,
+                    kept: &self.kept,
                 };
                 match &self.direct {
                     Some(d) => run_tool(turn, d.tool, &d.args),
@@ -194,6 +262,12 @@ impl Job {
         };
         // The app is gone when this fails.
         let _ = line.tell(News::Done(Box::new(Finished { outcome, history: self.history, memory: self.memory })));
+    }
+
+    /// OpenAI, for the chat and for pictures.
+    fn reach(&mut self) -> Result<Models, ApiError> {
+        let transport = self.transport()?;
+        Ok((Box::new(transport.clone()), Box::new(transport)))
     }
 
     fn transport(&mut self) -> Result<HttpTransport, ApiError> {
@@ -209,6 +283,10 @@ impl Job {
 /// Every frame: run the steps the worker asked for and take in its news.
 pub(crate) fn drain(app: &mut PhotocraftApp, ctx: &egui::Context) {
     forget_undone_layers(app);
+    let (looked, read) = (super::opening::looked(&mut app.assistant.opening), app.assistant.tray.arrived());
+    if super::sketch::follow(app) || looked || read {
+        changed(app, ctx);
+    }
     if !app.assistant.running() {
         return;
     }
@@ -343,6 +421,16 @@ fn finish(app: &mut PhotocraftApp, ctx: &egui::Context, finished: Finished) {
     a.history = history;
     a.memory.insert(running.document, memory);
     a.spent += spent;
+    // It never got as far as using them: they are there for the next try.
+    let unused = outcome.edits == 0 && outcome.rounds <= 1 && (outcome.error.is_some() || outcome.problem.is_some());
+    if unused && a.tray.pictures.is_empty() {
+        a.pictures.truncate(a.pictures.len().saturating_sub(running.attached.len()));
+        a.tray.pictures.clone_from(&running.attached);
+    }
+    // Marks have done their work once something came of them; a question back leaves them.
+    if running.marked && outcome.edits > 0 {
+        a.sketch.clear();
+    }
     if let Some(reply) = a.reply() {
         let (text, suggestions) = suggest::split(&reply.text);
         reply.text = text.replace("**", "").trim().to_string();

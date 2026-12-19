@@ -963,6 +963,8 @@ fn canvas_controls(
         crate::perspective_crop_ui::body(app, ui, rect);
     }
     crate::analysis::canvas::body(app, ui, rect, host);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::assistant::sketch::show(app, ui, rect, host.idx);
     // The frame is the active document's: another document on screen shows none (#18368).
     if primary && app.session.active_index() == Some(host.idx) {
         reported.crop = super::tools::crop::show_frame(app, ui, rect);

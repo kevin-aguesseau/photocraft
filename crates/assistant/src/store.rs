@@ -123,8 +123,8 @@ impl Conversation {
     }
 }
 
-/// Write beside the file, then rename over it, so a crash never leaves half a conversation.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write beside the file, then rename over it, so a crash never leaves half a file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {

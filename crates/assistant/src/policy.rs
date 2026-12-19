@@ -22,6 +22,8 @@ pub enum Ask {
     ColorMode,
     /// Sends part of the picture to the image model, which costs more than chat.
     Paint,
+    /// Saves something the person said, to follow from now on.
+    Remember,
 }
 
 /// The families of commands within reach.

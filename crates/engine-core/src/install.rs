@@ -46,6 +46,7 @@ const TABLES: &[Table] = &[
     ("vector_cmds", crate::vector_cmds::specs),
     ("smartselect_cmds", crate::smartselect_cmds::specs),
     ("named_cmds", crate::named_cmds::specs),
+    ("portrait_cmds", crate::portrait_cmds::specs),
     ("cutout_cmds", crate::cutout_cmds::specs),
     ("symmetry_cmds", crate::symmetry_cmds::specs),
     ("edit_cmds", crate::edit_cmds::specs),

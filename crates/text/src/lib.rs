@@ -35,6 +35,7 @@ pub mod layout;
 pub mod match_font;
 #[cfg(test)]
 mod match_font_recognition_tests;
+pub mod match_words;
 pub mod opentype_features;
 #[cfg(test)]
 mod opentype_features_per_language_tests;

@@ -2,12 +2,16 @@
 //!
 //! From top to bottom: Do it / Show me and the panel's actions; a card while the panel needs an
 //! answer (the OpenAI key, whether messages may be sent, Allow / Deny, a plan); the conversation,
-//! or the recipes or past conversations in its place; what the latest edit can still do (strength,
+//! or the recipes and looks, past conversations, settings or guide in its place; what the latest edit can still do (strength,
 //! compare, undo); the message field with the model.
 
 mod cards;
 mod chat;
+mod given;
+mod guide;
 mod history;
+mod looks;
+mod settings;
 
 use craft::behavior::{DocKey, IconId};
 use craft::ui::buttons::{Button, IconButton};
@@ -68,15 +72,12 @@ fn recipes() -> [(&'static str, &'static str, &'static str); 5] {
     ]
 }
 
-fn starters() -> [&'static str; 4] {
-    [tl!("What would you improve here?"), tl!("Make it warmer and a bit brighter"), tl!("Darken the sky"), tl!("Brighten the person and leave the rest")]
-}
-
 /// The panel body.
 pub(super) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if app.assistant.key == Key::Unknown {
         app.assistant.find_key();
     }
+    assistant::find_kept(app);
     Stack::new().fill().pad(Pad::Control).show(ui, |ui, _| {
         header(app, ui);
         cards::show(app, ui);
@@ -87,8 +88,10 @@ pub(super) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 variations(app, ui);
                 composer(app, ui);
             }
-            View::Recipes => recipe_list(app, ui),
+            View::Recipes => looks::show(app, ui),
             View::History => history::show(app, ui),
+            View::Settings => settings::show(app, ui),
+            View::Guide => guide::show(app, ui),
         }
     });
 }
@@ -116,8 +119,10 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let toggle = |ui: &mut egui::Ui, icon: &'static str, name: &'static str, on: bool, enabled: bool| {
                 IconButton::new(IconId::new(icon)).label(name).tooltip(name).selected(on).enabled(enabled).show(ui).clicked()
             };
-            if toggle(ui, "wand_sparkles", tl!("Recipes"), view == View::Recipes, true) {
-                app.assistant.view = if view == View::Recipes { View::Chat } else { View::Recipes };
+            if toggle(ui, "wand_sparkles", tl!("Recipes and looks"), view == View::Recipes, true) {
+                let a = &mut app.assistant;
+                a.view = if view == View::Recipes { View::Chat } else { View::Recipes };
+                (a.sure, a.kept_error, a.look_note) = (None, None, None);
             }
             if toggle(ui, "sparkles", tl!("AI Fill"), app.assistant.fill_open, true) {
                 app.assistant.fill_open = !app.assistant.fill_open;
@@ -129,31 +134,14 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if toggle(ui, "plus", tl!("New conversation"), false, !running) {
                 app.assistant.start_over();
             }
-            if toggle(ui, "settings", tl!("OpenAI API key"), app.assistant.key_open, true) {
-                app.assistant.key_open = !app.assistant.key_open;
-                app.assistant.key_draft.clear();
+            let settings = matches!(view, View::Settings | View::Guide);
+            if toggle(ui, "settings", tl!("Assistant settings"), settings, true) {
+                let a = &mut app.assistant;
+                a.view = if settings { View::Chat } else { View::Settings };
+                (a.sure, a.kept_error, a.rewording) = (None, None, None);
             }
         });
     });
-}
-
-fn recipe_list(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let enabled = can_ask(app);
-    let mut picked = None;
-    for (name, detail, request) in recipes() {
-        Stack::new().fill_width().show(ui, |ui, _| {
-            if Button::new(name).icon(IconId::new("wand_sparkles")).variant(Variant::SECONDARY).enabled(enabled).show(ui).clicked() {
-                picked = Some(request);
-            }
-            Text::new(detail).shade(Shade::Muted).show(ui);
-        });
-    }
-    if app.session.active().is_none() {
-        Text::new(tl!("Open an image to use these.")).shade(Shade::Muted).show(ui);
-    }
-    if let Some(request) = picked {
-        ask(app, ui, request);
-    }
 }
 
 /// The variations of the selected layer, when the image model made it.
@@ -222,8 +210,10 @@ fn latest_edit(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 fn composer(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let running = app.assistant.running();
     let open = app.session.active().is_some();
+    given::show(app, ui);
     let hint = match (open, app.assistant.show_me) {
         (false, _) => tl!("Open an image to start"),
+        _ if !assistant::sketch::marks(app).is_empty() => tl!("Say what to do where you drew…"),
         (true, false) => tl!("Ask for an edit…"),
         (true, true) => tl!("Ask how to do something…"),
     };
@@ -252,7 +242,7 @@ fn composer(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         if running {
             stop = Button::new(tl!("Stop")).icon(IconId::new("square")).show(ui).clicked();
         } else {
-            let ready = can_ask(app) && !app.assistant.draft.trim().is_empty();
+            let ready = can_ask(app) && !app.assistant.tray.reading() && !app.assistant.draft.trim().is_empty();
             send |= Button::new(tl!("Send")).icon(IconId::new("arrow_up")).variant(Variant::PRIMARY).enabled(ready).show(ui).clicked();
         }
     });
@@ -262,7 +252,12 @@ fn composer(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if send && can_ask(app) {
         assistant::send(app, ui.ctx());
     }
-    let mut note = tl!("Sends your message and a small preview of the image to OpenAI.").to_string();
+    let given = !app.assistant.tray.pictures.is_empty() || !assistant::sketch::marks(app).is_empty();
+    let mut note = if given {
+        tl!("Sends your message, a small preview of the image and what you attached or drew to OpenAI.").to_string()
+    } else {
+        tl!("Sends your message and a small preview of the image to OpenAI.").to_string()
+    };
     if app.assistant.spent > 0.0 {
         note = format!("{note} {} {}", tl!("This conversation:"), chat::dollars(app.assistant.spent));
     }

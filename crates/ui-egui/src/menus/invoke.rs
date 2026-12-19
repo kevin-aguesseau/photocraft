@@ -690,6 +690,12 @@ fn invoke_unguarded_typed(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str
             crate::assistant::open_fill(app).map_err(EngineError::Other)?;
             Ok(Value::Null)
         }
+        // Without the app (the command line, automation's own commands) the engine's command says it can't.
+        #[cfg(not(target_arch = "wasm32"))]
+        photocraft_engine::layer_menu_cmds::blend_into_scene::ID => {
+            crate::assistant::blend(app, ctx).map_err(EngineError::Other)?;
+            Ok(Value::Null)
+        }
         "help.about" => Ok(dialog_reply(crate::credits::open_about(app, Default::default()))),
         "help.systemInfo" => {
             let dialog = crate::credits::open_system_info(app);

@@ -209,8 +209,9 @@ fn the_panel_and_row_menus_offer_it_for_one_pixel_layer_or_smart_object_only() {
     assert!(!panel_menu_offers(&app) && !row_menu_offers(&app, false), "an adjustment layer");
 }
 
-/// Without a provider for the blend the command fails, says why in the status bar, and the
-/// document keeps its history, layers and active layer.
+/// The engine alone has no provider for the blend: the command fails and says why. In the app the menu item hands it to
+/// the Assistant, which sends nothing before the person agreed. The document keeps its history, layers and active
+/// layer.
 #[test]
 fn with_no_ai_service_set_up_the_command_says_so_and_leaves_the_document_unchanged() {
     let (mut app, layer) = small("rgb", 8);
@@ -219,9 +220,7 @@ fn with_no_ai_service_set_up_the_command_says_so_and_leaves_the_document_unchang
     let (history, layers, pixels) = (before.history.past_len(), before.doc.layers.len(), before.doc.layer(layer).unwrap().surface().unwrap().content_bounds());
     let ctx = app.ctx().clone();
     let result: Result<Value, String> = crate::menus::invoke(&mut app, &ctx, ID, json!({}));
-    let error = result.expect_err("no success without an AI service");
-    assert!(error.contains("no AI service"), "{error}");
-    assert!(app.ui.status_error && app.ui.status.contains("no AI service"), "the status bar says why: {}", app.ui.status);
+    assert!(result.is_ok() && app.assistant.asking_consent && !app.assistant.running(), "{result:?}");
     let after = app.session.active().unwrap();
     assert_eq!(after.history.past_len(), history, "no history state");
     assert_eq!(after.doc.layers.len(), layers, "no layer added or removed");

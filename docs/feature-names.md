@@ -41,6 +41,14 @@ Social sizes, Product shot and Mockup. Making new pixels is **AI Fill** (Edit �
 Change, Replace and Remove); its other layers are named AI Remove, AI Background, AI Expand, AI
 Change and AI Picture, and each keeps its **variations**. All are plain descriptions and use no other product's name.
 
+Drawing on the image has no name of its own: the button says "Draw on the image". The layer that AI Blend into
+Scene makes is named AI Blend.
+
+## Skin Clean-Up, Light and Select Letters
+
+`layer.newSkinCleanUp`, `layer.newLightLayer` and `select.letters` (`docs/assistant.md`) have no menu item.
+Their names say what they do and use no other product's name.
+
 ## By Description
 
 Select › By Description… selects what a few words name (`docs/select-by-description.md`). The name
