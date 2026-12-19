@@ -121,7 +121,7 @@ impl Toolbox<'_> {
         Ok(Output { value: json!({"selected": now.selection.map(|b| now.percent(b)), "note": "red shows what is selected"}), picture, error: None })
     }
 
-    fn grow_selection(&mut self, pixels: f64) -> Result<(), String> {
+    pub(super) fn grow_selection(&mut self, pixels: f64) -> Result<(), String> {
         let radius = pixels.abs().round().clamp(0.0, 500.0);
         if radius >= 1.0 {
             let command = if pixels > 0.0 { "select.modify.expand" } else { "select.modify.contract" };
@@ -228,10 +228,13 @@ impl Toolbox<'_> {
     /// and then apply a second time.
     fn on_picture(&mut self, command: &str, mut params: Value, area: Option<[f64; 4]>, name: &str) -> Result<u64, String> {
         let doc = self.document()?;
-        let picture = doc.picture(area).ok_or("there is no picture there")?.id;
+        let found = doc.picture(area).ok_or("there is no picture there")?;
+        let (picture, made) = (found.id, found.generative().is_some());
         let over: Vec<u64> = doc.layers.iter().take_while(|l| l.id != picture).filter(|l| hides(&doc, l, picture)).map(|l| l.id).collect();
         self.run("layer.select", json!({"layer": picture}))?;
-        params["layer"] = json!(picture);
+        // Nothing paints from a layer the image model made: an empty one above it stands in.
+        let stand_in = if made { Some(new_layer(&self.run("layer.new.layer", json!({"name": name}))?)?) } else { None };
+        params["layer"] = json!(stand_in.unwrap_or(picture));
         params["sampleAllLayers"] = json!(true);
         if !over.is_empty() {
             self.run("layer.setProps", json!({"layers": over, "visible": false}))?;
@@ -241,8 +244,11 @@ impl Toolbox<'_> {
         if !over.is_empty() {
             self.run("layer.setProps", json!({"layers": over, "visible": true}))?;
         }
-        result?;
         let after = self.document()?;
+        if let Some(id) = stand_in {
+            self.host.run("layer.delete", json!({"layer": id}))?;
+        }
+        result?;
         let made = after.layers.iter().find(|l| !before.contains(&l.id)).ok_or("nothing was filled")?.id;
         self.run("layer.renameLayer", json!({"layer": made, "name": name}))?;
         Ok(made)

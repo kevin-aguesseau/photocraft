@@ -40,6 +40,13 @@ impl Layer {
         self.raw["opacity"].as_f64().unwrap_or(1.0)
     }
 
+    /// The prompt, how many variations there are and which one shows (from 0), for a layer the
+    /// image model made.
+    pub fn generative(&self) -> Option<(&str, u64, u64)> {
+        let g = self.raw.get("generative")?;
+        Some((g["prompt"].as_str()?, g["variations"].as_u64()?, g["selected"].as_u64()?))
+    }
+
     pub fn has_mask(&self) -> bool {
         self.raw["hasMask"] == true
     }
@@ -222,6 +229,9 @@ impl Document {
         }
         if let Some(b) = l.bounds {
             v["box"] = self.percent(b);
+        }
+        if let Some((prompt, count, at)) = l.generative() {
+            v["generated"] = json!({"prompt": clipped(prompt, 200), "variation": format!("{} of {count}", at + 1)});
         }
         if l.opacity() < 0.999 {
             v["opacity"] = json!((l.opacity() * 100.0).round());

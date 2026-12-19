@@ -29,8 +29,8 @@ use crate::assistant::{self, Key, View};
 /// The message field's document key.
 const MESSAGE: DocKey = DocKey::new("photocraft.assistant-message");
 
-/// Work that needs no image model, ready to ask for.
-fn recipes() -> [(&'static str, &'static str, &'static str); 3] {
+/// Work ready to ask for. The last two have pictures made.
+fn recipes() -> [(&'static str, &'static str, &'static str); 5] {
     [
         (
             tl!("Clean up layers"),
@@ -51,6 +51,20 @@ fn recipes() -> [(&'static str, &'static str, &'static str); 3] {
             tl!("Square, 4:5 and story, one artboard each in this document."),
             tl!("Make social sizes of this image: square 1:1, portrait 4:5 and story 9:16, one artboard each, with the subject well placed in every one."),
         ),
+        (
+            tl!("Product shot"),
+            tl!("A clean studio background behind your product, with a soft shadow. Makes a picture."),
+            tl!(
+                "Turn this into a clean product shot: keep the product exactly as it is, replace the background with a plain light studio backdrop, and give the product a soft contact shadow. If it isn't clear what the product is, ask me first."
+            ),
+        ),
+        (
+            tl!("Mockup"),
+            tl!("Puts your design on a real-looking product. Makes a picture."),
+            tl!(
+                "Show this design as a mockup. Ask me what it should be on, such as a poster on a wall, a mug, a T-shirt, a tote bag or packaging, with short suggestions to pick from. Then make it: the design must stay readable and undistorted, with its own colors."
+            ),
+        ),
     ]
 }
 
@@ -70,6 +84,7 @@ pub(super) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             View::Chat => {
                 chat::show(app, ui);
                 latest_edit(app, ui);
+                variations(app, ui);
                 composer(app, ui);
             }
             View::Recipes => recipe_list(app, ui),
@@ -104,6 +119,10 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if toggle(ui, "wand_sparkles", tl!("Recipes"), view == View::Recipes, true) {
                 app.assistant.view = if view == View::Recipes { View::Chat } else { View::Recipes };
             }
+            if toggle(ui, "sparkles", tl!("AI Fill"), app.assistant.fill_open, true) {
+                app.assistant.fill_open = !app.assistant.fill_open;
+                (app.assistant.view, app.assistant.focus_fill) = (View::Chat, app.assistant.fill_open);
+            }
             if toggle(ui, "clock", tl!("Past conversations"), view == View::History, true) {
                 if view == View::History { app.assistant.view = View::Chat } else { assistant::show_history(app) }
             }
@@ -134,6 +153,44 @@ fn recipe_list(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     if let Some(request) = picked {
         ask(app, ui, request);
+    }
+}
+
+/// The variations of the selected layer, when the image model made it.
+fn variations(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let Some(st) = app.session.active() else { return };
+    let Some((layer, shown, count)) =
+        st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| l.generative.as_ref().map(|g| (l.id, g.selected, g.variations.len())))
+    else {
+        return;
+    };
+    let idle = !app.assistant.running();
+    let full = count >= photocraft_engine::generative_cmds::MAX_VARIATIONS;
+    let (mut go, mut more) = (None, false);
+    Row::new().label(tl!("Variations")).show(ui, |ui, _| {
+        let mut step = |ui: &mut egui::Ui, icon: &'static str, name: &'static str, to: Option<usize>| {
+            if IconButton::new(IconId::new(icon)).label(name).tooltip(name).enabled(idle && to.is_some()).show(ui).clicked() {
+                go = to;
+            }
+        };
+        step(ui, "chevron_left", tl!("Previous variation"), shown.checked_sub(1));
+        Text::new(format!("{} {}/{count}", tl!("Variation"), shown + 1)).show(ui);
+        step(ui, "chevron_right", tl!("Next variation"), Some(shown + 1).filter(|n| *n < count));
+        more = Button::new(tl!("Another"))
+            .icon(IconId::new("plus"))
+            .variant(Variant::SECONDARY)
+            .tooltip(tl!("Make another variation. It is charged to your OpenAI account."))
+            .enabled(can_ask(app) && !full)
+            .show(ui)
+            .clicked();
+    });
+    if let Some(index) = go
+        && let Err(e) = app.run(photocraft_engine::generative_cmds::SELECT_VARIATION, serde_json::json!({"layer": layer.0, "index": index}))
+    {
+        app.ui.status = e;
+    }
+    if more {
+        assistant::another(app, ui.ctx(), layer);
     }
 }
 

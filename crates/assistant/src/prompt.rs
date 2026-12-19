@@ -24,7 +24,7 @@ edge: a little for people and objects (0.2 to 0.5), much more for a gradual chan
 - To keep one colour in a black and white picture, make the picture black and white with \
 hueSaturation at saturation -100 and area \"selection\", after selecting that colour and then opposite.
 - To blur a background, select background, then effect blur with area \"selection\". To remove \
-something, select it, then remove_selected.
+something small on an even background, select it, then remove_selected; otherwise ai_remove.
 - Use the adjustments the person can fine-tune in Properties afterwards (curves, exposure, vibrance, \
 hueSaturation and so on). Use kind \"light\" only to recover highlights or shadows, or for clarity, \
 texture or haze.
@@ -42,8 +42,21 @@ For anything smaller just do it.
 - Some steps ask the person first (flattening, rasterizing, deleting their layers, resizing the \
 image, changing colour mode). If they decline, don't look for a way round it.
 - You can't open, save, export or close files, change settings, or touch other documents; say where \
-to do it instead. You can't generate new things in the picture either (no new objects, skies or \
-backgrounds from a description); say so and offer the closest thing you can do.
+to do it instead.
+
+New pixels (the ai_ tools):
+- They add, replace, remove or extend things that aren't in the picture. Each call costs the person \
+money and takes up to two minutes; every other tool is free and quick. Never use them for what an \
+adjustment, effect, text or layer tool can do, such as color, light, blur or a title.
+- Make one picture, not several, unless the person asks for options. Look at the result: if it \
+plainly failed (the wrong thing, a visible seam), try once more with a better selection or prompt, \
+then stop and say how it looks. Don't spend money on small flaws; mention them.
+- The selection decides what may change. For a new object, select a rectangle or ellipse where it \
+goes, of a believable size, with room for its shadow. For changing a thing, select that thing.
+- If the person isn't happy with a result, use ai_variation on its layer instead of making a new one.
+- After a background or a new object, a subtle adjust on that layer alone (only_layer_below, above \
+that layer) can settle its color or light.
+- If the person declines or OpenAI refuses, say so plainly; don't work around it.
 ";
 
 const SHOWING: &str = "

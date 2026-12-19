@@ -87,7 +87,9 @@ fn reply(ui: &mut egui::Ui, message: &Message, working: bool) {
         if working {
             Row::new().show(ui, |ui, _| {
                 Spinner::new().label(tl!("Working")).show(ui);
-                Text::new(tl!("Working…")).shade(Shade::Muted).show(ui);
+                let painting = message.chips.last().is_some_and(|c| !c.done && c.tool.starts_with("ai_"));
+                let what = if painting { tl!("Making a picture. This can take two minutes…") } else { tl!("Working…") };
+                Text::new(what).shade(Shade::Muted).show(ui);
             });
         }
         if let Some((model, cost)) = &message.cost {
@@ -135,6 +137,13 @@ fn tool_name(tool: &str) -> &'static str {
         "layer_style" => tl!("Styled a layer"),
         "mask" => tl!("Masked a layer"),
         "undo_last" => tl!("Took a step back"),
+        "ai_fill" => tl!("Painted"),
+        "ai_remove" => tl!("Removed and filled"),
+        "ai_background" => tl!("Replaced the background"),
+        "ai_expand" => tl!("Expanded the image"),
+        "ai_change_picture" => tl!("Redrew the image"),
+        "ai_new_layer" => tl!("Made a new layer"),
+        "ai_variation" => tl!("Changed the variation"),
         "show_plan" => tl!("Made a plan"),
         _ => tl!("Ran a command"),
     }

@@ -685,6 +685,11 @@ fn invoke_unguarded_typed(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str
             app.ui.palette.open = !app.ui.palette.open;
             Ok(Value::Null)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "edit.aiFill" => {
+            crate::assistant::open_fill(app).map_err(EngineError::Other)?;
+            Ok(Value::Null)
+        }
         "help.about" => Ok(dialog_reply(crate::credits::open_about(app, Default::default()))),
         "help.systemInfo" => {
             let dialog = crate::credits::open_system_info(app);

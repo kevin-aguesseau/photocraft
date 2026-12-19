@@ -7,6 +7,7 @@
 mod layers;
 mod layout;
 mod looks;
+mod pictures;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,8 +15,11 @@ use serde_json::{Value, json};
 
 use crate::agent::Hooks;
 use crate::document::Document;
+use crate::painter::{Painter, Quality};
 use crate::policy;
 use crate::tools;
+
+pub use pictures::{Area, Finished, MAX_PICTURES, MAX_VARIATIONS, Scene, Stage, Work};
 
 /// Longest side of the pictures the model is sent.
 pub const PREVIEW_SIDE: u32 = 1024;
@@ -59,6 +63,11 @@ pub trait Host {
     fn commands(&mut self) -> Result<Vec<CommandInfo>, String>;
     /// Render the document no larger than `max_side`.
     fn look(&mut self, view: View, max_side: u32) -> Result<Picture, String>;
+    /// Ready `scene` for the image model.
+    fn stage(&mut self, scene: &Scene) -> Result<Stage, String>;
+    /// Ready the picture that came back for the latest stage. `joins`: what surrounds the change
+    /// was to stay as it was, so match the colors to it.
+    fn finish(&mut self, picture: &str, joins: bool) -> Result<Finished, String>;
 }
 
 /// What a tool call gives back to the model.
@@ -75,11 +84,13 @@ impl Output {
     }
 }
 
-/// What outlives a turn: which layers the assistant made.
+/// What outlives a turn: which layers the assistant made, and what for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Memory {
     /// Layers the assistant made, which it may change and delete freely.
     pub ours: BTreeSet<u64>,
+    /// What the layers from the image model were made for.
+    pub works: BTreeMap<u64, Work>,
 }
 
 /// Where the document was before an edit. Showing and hiding layers makes no history state, so
@@ -104,7 +115,14 @@ pub struct Toolbox<'a> {
     host: &'a mut dyn Host,
     hooks: &'a mut dyn Hooks,
     memory: &'a mut Memory,
+    painter: &'a mut dyn Painter,
+    quality: Quality,
     show_me: bool,
+    /// Pictures made in this turn and what they cost, US dollars.
+    painted: usize,
+    spent: f64,
+    /// The person agreed to pictures being made.
+    may_paint: bool,
     catalogue: Option<Vec<CommandInfo>>,
     /// Layers made in this turn whose strength the person can dial.
     faders: Vec<u64>,
@@ -122,8 +140,30 @@ fn done(value: Value) -> Done {
 }
 
 impl<'a> Toolbox<'a> {
-    pub fn new(host: &'a mut dyn Host, hooks: &'a mut dyn Hooks, memory: &'a mut Memory, show_me: bool) -> Self {
-        Toolbox { host, hooks, memory, show_me, catalogue: None, faders: Vec::new(), before: Vec::new(), selected_here: false, edits: 0 }
+    pub fn new(
+        host: &'a mut dyn Host,
+        hooks: &'a mut dyn Hooks,
+        memory: &'a mut Memory,
+        painter: &'a mut dyn Painter,
+        quality: Quality,
+        show_me: bool,
+    ) -> Self {
+        Toolbox {
+            host,
+            hooks,
+            memory,
+            painter,
+            quality,
+            show_me,
+            painted: 0,
+            spent: 0.0,
+            may_paint: false,
+            catalogue: None,
+            faders: Vec::new(),
+            before: Vec::new(),
+            selected_here: false,
+            edits: 0,
+        }
     }
 
     pub fn hooks(&mut self) -> &mut dyn Hooks {
@@ -180,6 +220,13 @@ impl<'a> Toolbox<'a> {
             "arrange_layers" => self.arrange_layers(args),
             "layer_style" => self.layer_style(args),
             "mask" => self.mask(args),
+            "ai_fill" => self.ai_fill(args),
+            "ai_remove" => self.ai_remove(args),
+            "ai_background" => self.ai_background(args),
+            "ai_expand" => self.ai_expand(args),
+            "ai_change_picture" => self.ai_change_picture(args),
+            "ai_new_layer" => self.ai_new_layer(args),
+            "ai_variation" => self.ai_variation(args),
             "run_command" => self.run_command(args),
             _ => Err(format!("there is no tool named `{name}`")),
         };
@@ -393,9 +440,9 @@ impl<'a> Toolbox<'a> {
                 self.host.run("layer.setProps", json!({"layer": layer.id, "visible": visible}))?;
             }
         }
-        self.edits = self.edits.saturating_sub(1);
         let now = doc.ids();
         self.faders.retain(|id| now.contains(id));
+        self.edits = self.edits.saturating_sub(1);
         done(json!("undone"))
     }
 

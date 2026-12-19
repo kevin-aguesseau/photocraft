@@ -146,6 +146,9 @@ fn layer_sel(
         "linkGroup": l.link_group,
         "hasXmp": l.xmp.is_some(),
     });
+    if let Some(g) = &l.generative {
+        v["generative"] = json!({"prompt": g.prompt, "variations": g.variations.len(), "selected": g.selected});
+    }
     match &l.content {
         LayerContent::Group(g) => {
             v["children"] = Value::Array(g.children.iter().rev().map(|c| layer_sel(c, selected, instances, meta, detail)).collect());

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use crate::openai::{ApiError, Transport, Usage, request_body};
+use crate::painter::{Painter, Quality};
 use crate::policy::Ask;
 use crate::toolbox::{Host, Memory, Output, Picture, Toolbox};
 use crate::{prompt, tools};
@@ -49,6 +50,8 @@ pub trait Hooks {
 /// What a turn is given.
 pub struct Turn<'a> {
     pub transport: &'a mut dyn Transport,
+    pub painter: &'a mut dyn Painter,
+    pub quality: Quality,
     pub host: &'a mut dyn Host,
     pub hooks: &'a mut dyn Hooks,
     pub model: &'a str,
@@ -71,15 +74,40 @@ pub struct Outcome {
     pub edits: usize,
     /// Layers the turn made whose strength can be dialled.
     pub faders: Vec<u64>,
+    /// What the pictures made cost, US dollars.
+    pub pictures: f64,
+    /// Why the tool of [`run_tool`] didn't work, in its own words.
+    pub problem: Option<String>,
+}
+
+/// Run one tool the person picked themselves, without asking the model. The conversation keeps a
+/// note of it, so a later message can refer to it.
+pub fn run_tool(turn: Turn, name: &str, args: &Value) -> Outcome {
+    let Turn { host, hooks, painter, quality, text, history, memory, .. } = turn;
+    let cancel = hooks.cancel();
+    let mut toolbox = Toolbox::new(host, hooks, memory, painter, quality, false);
+    let output = run_call(&mut toolbox, &json!({"name": name, "arguments": args.to_string()}));
+    let mut out = Outcome { edits: toolbox.edits(), faders: toolbox.faders().to_vec(), pictures: toolbox.spent(), ..Outcome::default() };
+    if cancel.load(Ordering::Relaxed) {
+        out.error = Some(ApiError::Cancelled);
+    } else {
+        out.problem = output.error;
+    }
+    if out.edits > 0 {
+        let note = format!("[The person used the panel's own controls: {text}]");
+        history.push(json!({"role": "user", "content": [{"type": "input_text", "text": note}]}));
+        history.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": output.value.to_string()}]}));
+    }
+    out
 }
 
 /// Run one turn. On an error before the model answered anything, `history` is left as it was.
 pub fn run_turn(turn: Turn) -> Outcome {
-    let Turn { transport, host, hooks, model, show_me, text, history, memory } = turn;
+    let Turn { transport, painter, quality, host, hooks, model, show_me, text, history, memory } = turn;
     let cancel = hooks.cancel();
     let definitions = tools::definitions(show_me);
     let instructions = prompt::instructions(show_me);
-    let mut toolbox = Toolbox::new(host, hooks, memory, show_me);
+    let mut toolbox = Toolbox::new(host, hooks, memory, painter, quality, show_me);
     let start = history.len();
     history.push(user_message(text, &mut toolbox));
     prune_images(history, KEEP_IMAGES);
@@ -115,6 +143,7 @@ pub fn run_turn(turn: Turn) -> Outcome {
     }
     out.edits = toolbox.edits();
     out.faders = toolbox.faders().to_vec();
+    out.pictures = toolbox.spent();
     out
 }
 
@@ -141,7 +170,7 @@ fn run_call(toolbox: &mut Toolbox, call: &Value) -> Output {
         Some(Ok(Value::Null)) | None => json!({}),
         _ => return Output { error: Some("the arguments weren't a JSON object; call the tool again with valid JSON".into()), ..Output::default() },
     };
-    let detail = ["name", "title", "what", "query", "text"].iter().find_map(|k| args[*k].as_str()).map(|d| crate::document::clipped(d, 60));
+    let detail = ["name", "title", "what", "query", "text", "prompt"].iter().find_map(|k| args[*k].as_str()).map(|d| crate::document::clipped(d, 60));
     let detail = detail.or_else(|| args["command"].as_str().map(command_words));
     toolbox.hooks().event(Event::Tool { name: name.to_string(), detail });
     let output = toolbox.call(name, &args);

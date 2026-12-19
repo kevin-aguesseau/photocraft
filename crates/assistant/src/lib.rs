@@ -12,6 +12,7 @@
 //! - [`document`]: the document as the model reads it.
 //! - [`openai`] and [`sse`]: the request, the streamed reply and its errors ([`Transport`] is a
 //!   trait, so tests run without a network).
+//! - [`painter`]: the image API that makes new pixels.
 //! - [`keychain`]: the API key in the macOS Keychain.
 //! - [`store`]: past conversations. [`suggest`]: the next steps offered under a reply.
 //!
@@ -24,6 +25,7 @@ pub mod agent;
 pub mod document;
 pub mod keychain;
 pub mod openai;
+pub mod painter;
 pub mod policy;
 pub mod prompt;
 pub mod sse;
@@ -32,10 +34,11 @@ pub mod suggest;
 pub mod toolbox;
 pub mod tools;
 
-pub use agent::{Event, Hooks, Outcome, Turn, run_turn};
+pub use agent::{Event, Hooks, Outcome, Turn, run_tool, run_turn};
 pub use openai::{ApiError, HttpTransport, Transport, Usage};
+pub use painter::{Painter, Quality};
 pub use policy::Ask;
-pub use toolbox::{CommandInfo, Host, Memory, Picture, View};
+pub use toolbox::{Area, CommandInfo, Finished, Host, Memory, Picture, Scene, Stage, View};
 
 /// A model the user can pick in the Assistant panel.
 #[derive(Clone, Copy, Debug, PartialEq)]

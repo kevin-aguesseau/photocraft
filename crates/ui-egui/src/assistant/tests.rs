@@ -6,8 +6,11 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use photocraft_assistant::keychain::SecretStore;
 use photocraft_assistant::tools::{ADJUSTMENTS, EFFECTS, STYLES};
+use photocraft_codecs::{ChannelLayout, Image, SampleType};
 use photocraft_doc::{Document, LayerContent, LayerId};
 use serde_json::{Value, json};
 
@@ -54,7 +57,14 @@ fn model(rounds: Vec<Calls>) -> (String, Arc<Mutex<Vec<Value>>>) {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            requests.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            requests.lock().unwrap().push(body.clone());
+            if body["prompt"].is_string() {
+                let reply = painted(&body).to_string();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.len());
+                stream.write_all((head + &reply).as_bytes()).unwrap();
+                continue;
+            }
             let output: Vec<Value> = match rounds.pop_front() {
                 Some(calls) => calls
                     .into_iter()
@@ -79,6 +89,32 @@ fn model(rounds: Vec<Calls>) -> (String, Arc<Mutex<Vec<Value>>>) {
     });
     (address, seen)
 }
+
+/// The image model's answer: the picture it got, a little brighter all over as real ones come back, and yellow where
+/// the mask is open. Without a picture, or without a mask, all yellow.
+fn painted(body: &Value) -> Value {
+    let (w, h) = body["size"].as_str().and_then(|s| s.split_once('x')).map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap();
+    let open = |v: &Value| {
+        let data = v["image_url"].as_str()?.strip_prefix("data:image/png;base64,")?;
+        let img = photocraft_codecs::decode_as(photocraft_codecs::Format::Png, &STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!((img.width(), img.height()), (w, h), "the picture and its mask are the size asked for");
+        Some(img.convert(ChannelLayout::Rgba, SampleType::U8).data().to_vec())
+    };
+    let px = match (open(&body["images"][0]), open(&body["mask"])) {
+        (Some(image), Some(mask)) => {
+            let pairs = image.as_chunks::<4>().0.iter().zip(mask.as_chunks::<4>().0);
+            pairs
+                .flat_map(|(p, m)| if m[3] < 128 { YELLOW } else { [p[0].saturating_add(12), p[1].saturating_add(12), p[2].saturating_add(12), 255] })
+                .collect()
+        }
+        _ => YELLOW.repeat((w * h) as usize),
+    };
+    let img = Image::from_u8(w, h, ChannelLayout::Rgba, px).unwrap();
+    let png = photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &Default::default()).unwrap();
+    json!({"data": [{"b64_json": STANDARD.encode(png)}], "usage": {"input_tokens": 2000, "output_tokens": 5000, "input_tokens_details": {"text_tokens": 100, "image_tokens": 1900}}})
+}
+
+const YELLOW: [u8; 4] = [240, 220, 40, 255];
 
 /// A small picture: blue above, green below, a red ball in the middle.
 fn app() -> Box<PhotocraftApp> {
@@ -470,6 +506,19 @@ fn nothing_is_sent_before_the_person_agrees() {
 }
 
 #[test]
+fn ai_fill_sends_nothing_before_the_person_agrees() {
+    let mut app = app();
+    choose(&app, |c| c.agreed = false);
+    (app.assistant.fill, app.assistant.fill_open, app.assistant.fill_draft) = (super::Fill::Replace, true, "a sun".into());
+    let ctx = app.ctx().clone();
+    super::fill(&mut app, &ctx);
+    assert!(!app.assistant.running() && app.assistant.asking_consent);
+    super::agree(&mut app, &ctx, false);
+    assert!(!app.assistant.running() && app.assistant.waiting.is_none());
+    assert_eq!(app.assistant.fill_draft, "a sun", "the description is still there to use later");
+}
+
+#[test]
 fn a_conversation_comes_back_without_its_pictures() {
     let folder = tempfile::tempdir().unwrap();
     let mut app = app();
@@ -485,4 +534,127 @@ fn a_conversation_comes_back_without_its_pictures() {
     assert!(!app.assistant.history.iter().any(|i| i.to_string().contains("data:image")));
     super::delete(&mut app, &id);
     assert!(app.assistant.past.is_empty() && app.assistant.messages.is_empty());
+}
+
+/// The document's pixels, row by row from the top left.
+fn canvas(app: &PhotocraftApp) -> Vec<[f32; 4]> {
+    let doc = doc(app);
+    photocraft_compose::render(&doc, doc.bounds()).px.to_vec()
+}
+
+fn yellow(p: [f32; 4]) -> bool {
+    p[0] > 0.7 && p[1] > 0.6 && p[2] < 0.4 && p[3] > 0.99
+}
+
+#[test]
+fn pictures_change_what_they_were_made_for_and_not_a_pixel_more() {
+    let ball = ("select", json!({"what": "rectangle", "region": [37.5, 25, 25, 50]}));
+    for (tool, args) in [
+        ("ai_fill", json!({"prompt": "a sun", "name": "Sun"})),
+        ("ai_fill", json!({"prompt": "a sun", "name": "Sun", "replace": true})),
+        ("ai_remove", json!({})),
+        ("ai_background", json!({"prompt": "a beach", "selected": true})),
+    ] {
+        let mut app = app();
+        let picture = app.session.active().unwrap().active_layer.unwrap();
+        let (before, shown, own, count) = (doc(&app), canvas(&app), pixels(&app, picture), steps(&app));
+        let seen = say(&mut app, "paint", vec![vec![ball.clone(), (tool, args.clone())]]);
+        assert_eq!(settle(&mut app, true), ["Paint"], "{tool} asks the first time");
+        assert_eq!(failures(&app), Vec::<String>::new(), "{tool}");
+        let now = canvas(&app);
+        // x 90..150, y 40..120, and a soft edge around it.
+        let near = |i: usize, by: usize| (90 - by..150 + by).contains(&(i % 240)) && (40 - by..120 + by).contains(&(i / 240));
+        for (i, (a, b)) in shown.iter().zip(&now).enumerate() {
+            assert!(a == b || near(i, 10), "{tool}: changed at {}, {}", i % 240, i / 240);
+        }
+        assert!(yellow(now[80 * 240 + 120]), "{tool}: {:?}", now[80 * 240 + 120]);
+        assert_eq!((pixels(&app, picture), steps(&app)), (own, count + 1), "{tool}");
+        assert!(app.assistant.spent > 0.15, "the picture is counted");
+        let sent = seen.lock().unwrap().iter().find(|b| b["prompt"].is_string()).cloned().unwrap();
+        assert_eq!(sent["store"], json!(false));
+        undo(&mut app);
+        assert_eq!(doc(&app), before, "{tool}: one Undo takes it back");
+    }
+}
+
+#[test]
+fn expanding_fills_only_the_new_canvas_and_keeps_the_picture() {
+    let mut app = app();
+    let shown = canvas(&app);
+    say(&mut app, "wider", vec![vec![("ai_expand", json!({"aspect": "2:1", "toward": "right"}))]]);
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    let (now, size) = (canvas(&app), doc(&app).size);
+    assert_eq!((size.width, size.height), (320, 160));
+    let bad: Vec<_> = now.iter().enumerate().filter(|(i, p)| !(p[3] > 0.99 && (i % 320 < 244 || yellow(**p)))).map(|(i, p)| (i % 320, i / 320, *p)).collect();
+    assert!(bad.is_empty(), "the new part is filled to its edges: {} {:?} {:?}", bad.len(), &bad[..bad.len().min(6)], bad.last());
+    let moved = now.iter().enumerate().filter(|(i, _)| i % 320 < 230).any(|(i, p)| *p != shown[i / 320 * 240 + i % 320]);
+    assert!(!moved, "the picture stays");
+}
+
+#[test]
+fn ai_fill_runs_without_the_chat_model_and_variations_switch_and_add_up() {
+    let mut app = app();
+    let ctx = app.ctx().clone();
+    let (address, seen) = model(vec![]);
+    app.assistant.endpoint = Some(address);
+    crate::menus::invoke(&mut app, &ctx, "edit.aiFill", json!({})).unwrap();
+    assert!(app.assistant.fill_open);
+    app.run("select.rect", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    (app.assistant.fill, app.assistant.fill_draft) = (super::Fill::Replace, "a sun".into());
+    super::fill(&mut app, &ctx);
+    while app.assistant.question.is_none() {
+        drain(&mut app, &ctx);
+    }
+    super::answer(&mut app, true);
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    let count = |app: &PhotocraftApp| doc(app).layer(layer).unwrap().generative.as_ref().map(|g| (g.selected, g.variations.len()));
+    assert_eq!(count(&app), Some((0, 1)));
+    super::another(&mut app, &ctx, layer);
+    assert_eq!(settle(&mut app, true), Vec::<String>::new(), "asked once for good");
+    assert_eq!(count(&app), Some((1, 2)));
+    assert_eq!(photocraft_assistant::toolbox::MAX_VARIATIONS as usize, photocraft_engine::generative_cmds::MAX_VARIATIONS);
+    let bodies = seen.lock().unwrap().clone();
+    assert!(bodies.len() == 2 && bodies.iter().all(|b| b["prompt"].as_str().unwrap().contains("a sun")), "only pictures were asked for");
+    assert_eq!(bodies[0]["images"], bodies[1]["images"], "another variation starts from the same picture, not from the first result");
+}
+
+#[test]
+fn a_stop_while_a_picture_is_asked_for_leaves_the_canvas_alone() {
+    let mut app = app();
+    let before = doc(&app);
+    say(&mut app, "wider", vec![vec![("ai_expand", json!({"aspect": "2:1"}))]]);
+    let ctx = app.ctx().clone();
+    while app.assistant.question.is_none() {
+        drain(&mut app, &ctx);
+    }
+    super::stop(&mut app);
+    settle(&mut app, true);
+    assert_eq!(doc(&app), before);
+}
+
+#[test]
+fn the_other_tools_go_on_working_over_a_generated_layer() {
+    let mut app = app();
+    let picture = app.session.active().unwrap().active_layer.unwrap();
+    let own = pixels(&app, picture);
+    let rect = |r: [i32; 4]| ("select", json!({"what": "rectangle", "region": r}));
+    let calls: Calls = vec![
+        ("ai_change_picture", json!({"prompt": "autumn", "name": "Autumn"})),
+        rect([30, 30, 30, 30]),
+        ("ai_fill", json!({"prompt": "a sun", "name": "Sun"})),
+        ("heal_spots", json!({"spots": [[50, 50, 4]]})),
+        rect([40, 40, 10, 10]),
+        ("remove_selected", json!({})),
+        ("run_command", json!({"command": "filter.blur.gaussianBlur", "params": {"radius": 2}})),
+        ("place_layer", json!({"layer": "Sun", "place": "top left", "scale": 60})),
+        ("ai_variation", json!({"layer": "Sun"})),
+        ("ai_variation", json!({"layer": "Sun", "show": 1})),
+    ];
+    say(&mut app, "a lot", vec![calls]);
+    settle(&mut app, true);
+    assert_eq!(failures(&app), Vec::<String>::new());
+    assert_eq!(pixels(&app, picture), own);
 }

@@ -7,14 +7,14 @@ use super::{Done, Toolbox, done, new_layer, within};
 use crate::document::Document;
 
 /// Space kept between a placed layer and the canvas's edge, in percent of the shorter side.
-const MARGIN: f64 = 5.0;
+pub(super) const MARGIN: f64 = 5.0;
 /// Widest a one-line title may get, in percent of the canvas width.
 const WIDEST: f64 = 90.0;
 /// Most artboards one request makes.
 const MAX_SIZES: usize = 8;
 
 /// Where `place` is: the document point, and the matching corner or side of the layer.
-fn anchor(doc: &Document, place: &str) -> (f64, f64, &'static str) {
+pub(super) fn anchor(doc: &Document, place: &str) -> (f64, f64, &'static str) {
     let m = MARGIN / 100.0 * doc.width.min(doc.height);
     let (left, mid_x, right) = (m, doc.width / 2.0, doc.width - m);
     let (top, mid_y, bottom) = (m, doc.height / 2.0, doc.height - m);
@@ -32,7 +32,7 @@ fn anchor(doc: &Document, place: &str) -> (f64, f64, &'static str) {
 }
 
 /// Width over height from "4:5", "4x5", "4/5" or "0.8".
-fn ratio(s: &str) -> Option<f64> {
+pub(super) fn ratio(s: &str) -> Option<f64> {
     let parts: Vec<f64> = s.split([':', 'x', '/', '×']).filter_map(|p| p.trim().parse().ok()).collect();
     let r = match parts[..] {
         [w, h] if h > 0.0 => w / h,

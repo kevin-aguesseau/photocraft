@@ -2,15 +2,22 @@
 
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Pad, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::choice::Segmented;
+use craft::ui::contract::{Bind, Entry, Pad, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::pickers::Select;
+use craft::ui::primitives::SubmitKey;
+use craft::ui::runtime::env::Label;
 use craft::ui::style::{SurfaceKind, TypeRole, Variant};
 use craft::ui::text::TextField;
 use photocraft_assistant::{Ask, keychain};
 
 use crate::PhotocraftApp;
-use crate::assistant::{self, Key, Question};
+use crate::assistant::{self, Fill, Key, Question};
+
+/// The AI Fill field's document key.
+const FILL: craft::behavior::DocKey = craft::behavior::DocKey::new("photocraft.assistant-fill");
 
 pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if app.assistant.key_open {
@@ -20,6 +27,74 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         consent(app, ui);
     }
     question(app, ui);
+    if app.assistant.fill_open && app.assistant.question.is_none() && !app.assistant.asking_consent {
+        fill(app, ui);
+    }
+}
+
+/// AI Fill: new pixels without a conversation.
+fn fill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let (open, selected) = app.session.active().map_or((false, false), |st| (true, st.doc.selection.is_some()));
+    let ready = super::can_ask(app);
+    let fast = assistant::choices(app).fast_pictures;
+    let (mut go, mut close, mut quality) = (false, false, None);
+    card(ui, tl!("AI Fill"), |ui| {
+        let a = &mut app.assistant;
+        if selected {
+            let ways = [
+                Entry::new(Fill::Change, Label::from(tl!("Change"))),
+                Entry::new(Fill::Replace, Label::from(tl!("Replace"))),
+                Entry::new(Fill::Remove, Label::from(tl!("Remove"))),
+            ];
+            if let Some(how) = Segmented::new(tl!("What happens to the selection"), Bind::given(a.fill), &ways).show(ui).events.committed() {
+                a.fill = *how;
+            }
+        }
+        let why = match (open, selected, a.fill) {
+            (false, ..) => tl!("Open an image to start"),
+            (_, false, _) => tl!("Nothing is selected, so this redraws the whole image on a new layer. Select an area to change only that."),
+            (.., Fill::Change) => tl!("Sees what is selected, and adds to it or changes it."),
+            (.., Fill::Replace) => tl!("Paints something else where the selection is."),
+            (.., Fill::Remove) => tl!("Takes away what is selected and makes up what was behind it."),
+        };
+        Text::new(why).shade(Shade::Muted).show(ui);
+        let needs_words = !(selected && a.fill == Fill::Remove);
+        if needs_words {
+            let field = TextField::new(tl!("What you'd like to see"), Bind::bound(&mut a.fill_draft))
+                .lines(2)
+                .max_lines(5)
+                .placeholder(tl!("A small red rowing boat…"))
+                .submits()
+                .submit_key(SubmitKey::Enter)
+                .doc_key(FILL)
+                .sizing(Sizing::FillWidth)
+                .enabled(open)
+                .show(ui);
+            go |= field.submitted;
+        }
+        let kinds = [Entry::new(false, Label::from(tl!("Best quality"))), Entry::new(true, Label::from(tl!("Fast, lower cost")))];
+        if let Some(v) = Select::new(tl!("Picture quality"), Bind::given(fast), &kinds).sizing(Sizing::FillWidth).show(ui).events.committed() {
+            quality = Some(*v);
+        }
+        let can = ready && (!needs_words || !a.fill_draft.trim().is_empty());
+        Row::new().show(ui, |ui, _| {
+            go |= Button::new(tl!("Generate")).variant(Variant::PRIMARY).enabled(can).show(ui).clicked();
+            close = Button::new(tl!("Close")).variant(Variant::SECONDARY).show(ui).clicked();
+        });
+        go &= can;
+    });
+    if app.assistant.focus_fill && crate::panel_docking::focus_panel_body(app, ui, assistant::PANEL, FILL) {
+        app.assistant.focus_fill = false;
+    }
+    if let Some(fast) = quality {
+        assistant::choose(app, |c| c.fast_pictures = fast);
+    }
+    if close {
+        app.assistant.fill_open = false;
+        assistant::changed(app, ui.ctx());
+    } else if go {
+        assistant::fill(app, ui.ctx());
+    }
 }
 
 /// A raised card titled `title`.
@@ -87,7 +162,7 @@ fn consent(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut answer = None;
     card(ui, tl!("Send this image to OpenAI?"), |ui| {
         let what = tl!(
-            "The assistant sends what you write, the names of your layers and small previews of the image (1024 pixels at most) to OpenAI. The file itself stays here."
+            "The assistant sends what you write, the names of your layers and small previews of the image (1024 pixels at most) to OpenAI. To make a picture it also sends that part of the image in more detail, after asking once. The file itself stays here."
         );
         Text::new(what).shade(Shade::Muted).show(ui);
         answer = answer.or(choice(ui, tl!("Agree and send"), tl!("Not now")));
@@ -122,13 +197,20 @@ fn question(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     if let Some(yes) = answer {
-        app.assistant.answer(yes);
+        assistant::answer(app, yes);
+        assistant::changed(app, ui.ctx());
     }
 }
 
 /// What the assistant wants to do, and why it asks.
 fn words(ask: Ask) -> (&'static str, &'static str) {
     match ask {
+        Ask::Paint => (
+            tl!("Let OpenAI make pictures?"),
+            tl!(
+                "For this, the part of the image it works on goes to OpenAI in more detail, up to about 2560 × 1440 pixels. Each picture is charged to your OpenAI account, and costs more than chat. You won't be asked again."
+            ),
+        ),
         Ask::Flatten => (tl!("Merge layers?"), tl!("The merged layers can't be edited on their own any more.")),
         Ask::Rasterize => (tl!("Turn this into pixels?"), tl!("Its text, shape or settings can't be edited any more.")),
         Ask::Delete => (tl!("Delete something you made?"), tl!("The assistant didn't make this, so it asks first.")),

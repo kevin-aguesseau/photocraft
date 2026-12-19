@@ -8,7 +8,7 @@ use craft::automation::control::Reply;
 use craft::automation::screenshot::settle_ms;
 use craft::ui::runtime::access::{Politeness, announce};
 use photocraft_assistant::keychain::{self, Keychain};
-use photocraft_assistant::{ApiError, Event, HttpTransport, Memory, Model, Outcome, Turn, run_turn, store, suggest};
+use photocraft_assistant::{ApiError, Event, HttpTransport, Memory, Model, Outcome, Quality, Turn, run_tool, run_turn, store, suggest};
 use photocraft_doc::{DocId, Document};
 use photocraft_engine::HistoryMark;
 use serde_json::Value;
@@ -34,8 +34,20 @@ pub(super) struct Running {
     /// The background job the latest step waits for.
     pub job: Option<u64>,
     model: Model,
-    request: String,
+    /// The request as History shows it.
+    label: String,
+    /// The image model's quality, when that is all that runs.
+    direct: Option<Quality>,
     show_me: bool,
+}
+
+/// A tool the person picked in the panel: it runs without asking the chat model.
+#[derive(Clone)]
+pub(crate) struct Direct {
+    pub tool: &'static str,
+    pub args: Value,
+    /// What it is, in the person's words.
+    pub text: String,
 }
 
 /// What the worker hands back.
@@ -52,23 +64,53 @@ pub(crate) fn send(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if !choices(app).agreed {
+        // Agreeing now sends this message, not a fill that was asked for before it.
+        app.assistant.waiting = None;
         app.assistant.asking_consent = true;
+        changed(app, ctx);
         return;
     }
     app.assistant.draft.clear();
-    start(app, ctx, text);
+    start(app, ctx, text, None);
+}
+
+/// Draw the panel again: what it shows changed after it was drawn in this frame.
+pub(crate) fn changed(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    app.assistant.changes += 1;
+    ctx.request_repaint();
+}
+
+/// Run `what` on the open document.
+pub(crate) fn direct(app: &mut PhotocraftApp, ctx: &egui::Context, what: Direct) {
+    if app.assistant.running() || app.session.active().is_none() {
+        return;
+    }
+    if !choices(app).agreed {
+        app.assistant.waiting = Some(what);
+        app.assistant.asking_consent = true;
+        changed(app, ctx);
+        return;
+    }
+    app.assistant.fill_open = false;
+    app.assistant.fill_draft.clear();
+    start(app, ctx, what.text.clone(), Some(what));
 }
 
 /// The person agreed to send, or not.
 pub(crate) fn agree(app: &mut PhotocraftApp, ctx: &egui::Context, yes: bool) {
     app.assistant.asking_consent = false;
+    changed(app, ctx);
+    let waiting = app.assistant.waiting.take();
     if yes {
         choose(app, |c| c.agreed = true);
-        send(app, ctx);
+        match waiting {
+            Some(what) => direct(app, ctx, what),
+            None => send(app, ctx),
+        }
     }
 }
 
-fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String) {
+fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String, direct: Option<Direct>) {
     // What is being typed on the canvas belongs to the person's own step.
     if app.ui.text_edit.is_some() {
         crate::type_tool::commit(app);
@@ -76,7 +118,9 @@ fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String) {
     let Some((document, name)) = app.session.active().map(|st| (st.doc.id, st.doc.name.clone())) else { return };
     let Some(mark) = app.session.mark_history(document) else { return };
     let revision = app.session.active().map_or(0, |st| st.revision);
-    let model = photocraft_assistant::model(&choices(app).model);
+    let chosen = choices(app);
+    let (model, quality) = (photocraft_assistant::model(&chosen.model), chosen.quality());
+    let label = history_label(&text, direct.is_some());
     let a = &mut app.assistant;
     a.view = super::View::Chat;
     a.last = None;
@@ -87,26 +131,29 @@ fn start(app: &mut PhotocraftApp, ctx: &egui::Context, text: String) {
 
     let (news, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let line = Line { news, requests: a.requests.clone(), cancel: Arc::clone(&cancel), ctx: ctx.clone() };
+    let line = Line { news, requests: a.requests.clone(), cancel: Arc::clone(&cancel), ctx: ctx.clone(), paints: chosen.paints, reference: None };
     let job = Job {
         // A stand-in for the Keychain stays on this thread; the Keychain itself may ask the person, so it is read on
         // the worker.
         key: a.secrets.as_deref().map(keychain::api_key),
         endpoint: a.endpoint.clone(),
         model: model.id,
-        show_me: a.show_me,
-        text: text.clone(),
+        quality,
+        show_me: a.show_me && direct.is_none(),
+        text,
         history: std::mem::take(&mut a.history),
         memory: a.memory.remove(&document).unwrap_or_default(),
+        direct,
     };
-    let show_me = a.show_me;
+    let show_me = job.show_me;
+    let direct = job.direct.is_some().then_some(quality);
     let spawned = std::thread::Builder::new().name("assistant".into()).spawn(move || job.run(line));
     if let Err(e) = spawned {
         app.session.keep_history(&mark);
         app.assistant.messages.push(Message::new(Role::Note { error: true }, format!("{} {e}", tl!("The assistant couldn't start:"))));
         return;
     }
-    app.assistant.running = Some(Running { news: rx, cancel, document, mark, revision, edited_meanwhile: false, job: None, model, request: text, show_me });
+    app.assistant.running = Some(Running { news: rx, cancel, document, mark, revision, edited_meanwhile: false, job: None, model, label, direct, show_me });
 }
 
 /// What the worker runs.
@@ -114,25 +161,35 @@ struct Job {
     key: Option<Result<Option<String>, String>>,
     endpoint: Option<String>,
     model: &'static str,
+    quality: Quality,
     show_me: bool,
     text: String,
     history: Vec<Value>,
     memory: Memory,
+    direct: Option<Direct>,
 }
 
 impl Job {
     fn run(mut self, line: Line) {
         let outcome = match self.transport() {
-            Ok(mut transport) => run_turn(Turn {
-                transport: &mut transport,
-                host: &mut line.clone(),
-                hooks: &mut line.clone(),
-                model: self.model,
-                show_me: self.show_me,
-                text: &self.text,
-                history: &mut self.history,
-                memory: &mut self.memory,
-            }),
+            Ok(mut transport) => {
+                let turn = Turn {
+                    painter: &mut transport.clone(),
+                    transport: &mut transport,
+                    quality: self.quality,
+                    host: &mut line.clone(),
+                    hooks: &mut line.clone(),
+                    model: self.model,
+                    show_me: self.show_me,
+                    text: &self.text,
+                    history: &mut self.history,
+                    memory: &mut self.memory,
+                };
+                match &self.direct {
+                    Some(d) => run_tool(turn, d.tool, &d.args),
+                    None => run_turn(turn),
+                }
+            }
             Err(e) => Outcome { error: Some(e), ..Outcome::default() },
         };
         // The app is gone when this fails.
@@ -275,7 +332,12 @@ fn show(app: &mut PhotocraftApp, event: Event) {
 fn finish(app: &mut PhotocraftApp, ctx: &egui::Context, finished: Finished) {
     let Some(running) = app.assistant.running.take() else { return };
     let Finished { outcome, history, memory } = finished;
-    let spent = photocraft_assistant::cost(&running.model, &outcome.usage);
+    let spent = photocraft_assistant::cost(&running.model, &outcome.usage) + outcome.pictures;
+    let by = match running.direct {
+        Some(quality) => quality.label().to_string(),
+        None if outcome.pictures > 0.0 => format!("{} + {}", running.model.label, choices(app).quality().label()),
+        None => running.model.label.to_string(),
+    };
     let a = &mut app.assistant;
     a.question = None;
     a.history = history;
@@ -285,7 +347,7 @@ fn finish(app: &mut PhotocraftApp, ctx: &egui::Context, finished: Finished) {
         let (text, suggestions) = suggest::split(&reply.text);
         reply.text = text.replace("**", "").trim().to_string();
         reply.suggestions = suggestions;
-        reply.cost = (outcome.rounds > 0 && spent > 0.0).then(|| (running.model.label.to_string(), spent));
+        reply.cost = (spent > 0.0).then_some((by, spent));
         for chip in &mut reply.chips {
             chip.done = true;
         }
@@ -301,9 +363,21 @@ fn finish(app: &mut PhotocraftApp, ctx: &egui::Context, finished: Finished) {
     } else if outcome.capped {
         a.messages.push(Message::new(Role::Note { error: false }, tl!("This took more steps than one request may. Say “go on” to continue.")));
     }
+    if let Some(problem) = outcome.problem.clone().filter(|_| outcome.error.is_none()) {
+        a.messages.push(Message::new(Role::Note { error: true }, problem));
+    }
     a.messages.retain(|m| m.role != Role::Assistant || !m.text.is_empty() || !m.chips.is_empty());
     settle_history(app, running, &outcome);
     super::save(app);
+}
+
+fn history_label(text: &str, direct: bool) -> String {
+    let mut request: String = text.lines().next().unwrap_or_default().chars().take(LABEL).collect();
+    if request.len() < text.len() {
+        request.push('…');
+    }
+    // What the person picked themselves names itself.
+    if direct { request } else { format!("{} {request}", tl!("Assistant:")) }
 }
 
 /// Make the turn's steps one, unless the person's own are among them.
@@ -316,11 +390,7 @@ fn settle_history(app: &mut PhotocraftApp, running: Running, outcome: &Outcome) 
         }
         return;
     }
-    let mut request: String = running.request.lines().next().unwrap_or_default().chars().take(LABEL).collect();
-    if request.len() < running.request.len() {
-        request.push('…');
-    }
-    let label = format!("{} {request}", tl!("Assistant:"));
+    let label = running.label;
     if app.session.fold_history(&running.mark, &label) {
         app.assistant.last = LastEdit::new(app, running.mark, label, &outcome.faders);
     }
@@ -332,4 +402,5 @@ fn forget_undone_layers(app: &mut PhotocraftApp) {
     let Some(st) = app.session.active() else { return };
     let Some(memory) = app.assistant.memory.get_mut(&st.doc.id) else { return };
     memory.ours.retain(|id| st.doc.layer(photocraft_doc::LayerId(*id)).is_some());
+    memory.works.retain(|id, _| st.doc.layer(photocraft_doc::LayerId(*id)).is_some());
 }

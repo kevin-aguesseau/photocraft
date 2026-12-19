@@ -6,8 +6,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use craft::automation::control::ControlRequest;
-use photocraft_assistant::{Ask, CommandInfo, Event, Hooks, Host, Picture, View};
+use photocraft_assistant::{Ask, CommandInfo, Event, Finished, Hooks, Host, Picture, Scene, Stage, View};
 use photocraft_doc::Document;
+use photocraft_engine::generative_cmds::pixels::Reference;
 use serde_json::{Value, json};
 
 use super::Question;
@@ -31,6 +32,10 @@ pub(super) struct Line {
     pub requests: Sender<ControlRequest>,
     pub cancel: Arc<AtomicBool>,
     pub ctx: egui::Context,
+    /// The person agreed to pictures being made, for good.
+    pub paints: bool,
+    /// What the latest picture sent is matched with when its result comes.
+    pub reference: Option<Reference>,
 }
 
 impl Line {
@@ -50,6 +55,12 @@ impl Line {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    fn document(&self) -> Result<Arc<Document>, String> {
+        let (tx, rx) = channel();
+        self.tell(News::Document(tx))?;
+        self.wait(&rx)?
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -78,10 +89,17 @@ impl Host for Line {
     }
 
     fn look(&mut self, view: View, max_side: u32) -> Result<Picture, String> {
-        let (tx, rx) = channel();
-        self.tell(News::Document(tx))?;
-        let document = self.wait(&rx)??;
-        super::picture::render(&document, view, max_side)
+        super::picture::render(self.document()?.as_ref(), view, max_side)
+    }
+
+    fn stage(&mut self, scene: &Scene) -> Result<Stage, String> {
+        let (stage, reference) = super::scene::stage(self.document()?.as_ref(), scene)?;
+        self.reference = Some(reference);
+        Ok(stage)
+    }
+
+    fn finish(&mut self, picture: &str, joins: bool) -> Result<Finished, String> {
+        super::scene::finish(picture, &self.reference.take().ok_or("no picture was being made")?, joins)
     }
 }
 
@@ -92,6 +110,9 @@ impl Hooks for Line {
     }
 
     fn approve(&mut self, ask: Ask, what: &str) -> bool {
+        if ask == Ask::Paint && self.paints {
+            return true;
+        }
         let (answer, rx) = channel();
         self.tell(News::Question(Question::Allow { ask, what: what.to_string(), answer })).and_then(|()| self.wait(&rx)).unwrap_or(false)
     }

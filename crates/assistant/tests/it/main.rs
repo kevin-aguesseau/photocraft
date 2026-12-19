@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use photocraft_assistant::agent::{KEEP_IMAGES, MAX_CHECKS, MAX_ROUNDS};
 use photocraft_assistant::openai::Reply;
+use photocraft_assistant::painter::{Order, Painted};
+use photocraft_assistant::toolbox::{MAX_PICTURES, MAX_VARIATIONS};
 use photocraft_assistant::{ApiError, Ask, CommandInfo, Event, Hooks, Host, Memory, Outcome, Picture, Transport, Turn, Usage, View, run_turn};
+use photocraft_assistant::{Area, Finished, Painter, Quality, Scene as Shot, Stage, run_tool};
 use serde_json::{Value, json};
 
 /// Replies from a script, then the last one for ever.
@@ -44,6 +47,20 @@ fn calls(list: &[(&str, Value)]) -> Result<Reply, ApiError> {
     Ok(Reply { output, usage: Usage { input: 100, cached: 10, output: 5 } })
 }
 
+/// Paints the same picture each time, or fails.
+#[derive(Default)]
+struct Studio {
+    orders: Vec<Order>,
+    fails: Option<ApiError>,
+}
+
+impl Painter for Studio {
+    fn paint(&mut self, order: &Order, _cancel: &AtomicBool) -> Result<Painted, ApiError> {
+        self.orders.push(order.clone());
+        self.fails.clone().map_or(Ok(Painted { picture: "painted".into(), cost: 0.05 }), Err)
+    }
+}
+
 /// A document with a photo (2) under a title (3), which answers the commands the tools use.
 struct App {
     layers: Vec<Value>,
@@ -51,6 +68,8 @@ struct App {
     selected: bool,
     ran: Vec<(String, Value)>,
     looks: usize,
+    shots: Vec<Shot>,
+    mode: &'static str,
 }
 
 impl App {
@@ -64,6 +83,8 @@ impl App {
             selected: false,
             ran: Vec::new(),
             looks: 0,
+            shots: Vec::new(),
+            mode: "Rgb",
         }
     }
 
@@ -82,11 +103,23 @@ impl Host for App {
     fn run(&mut self, command: &str, params: Value) -> Result<Value, String> {
         self.ran.push((command.to_string(), params.clone()));
         Ok(match command {
-            "document.inspect" => json!({"name": "a.psd", "path": "/secret/a.psd", "width": 400, "height": 300, "resolution": 72, "mode": "Rgb", "depth": 8,
+            "document.inspect" => {
+                json!({"name": "a.psd", "path": "/secret/a.psd", "width": 400, "height": 300, "resolution": 72, "mode": self.mode, "depth": 8,
                 "hasSelection": self.selected, "selectionBounds": [0, 0, 10, 10], "layers": self.layers, "activeLayer": 2, "selectedLayers": [2],
-                "historySelection": {"rows": [{"stateId": self.ran.len().to_string(), "current": true}]}}),
+                "historySelection": {"rows": [{"stateId": self.ran.len().to_string(), "current": true}]}})
+            }
             "layer.duplicate" => self.add("Pixel", &params),
             "layer.smartObjects.convertToSmartObject" => self.add("Smart Object", &params),
+            "layer.generative.place" => {
+                let v = self.add("Pixel", &params);
+                self.layers[1]["generative"] = json!({"prompt": params["prompt"], "variations": 1, "selected": 0});
+                self.layers[1]["hasMask"] = json!(!params["mask"].is_null());
+                v
+            }
+            "select.rect" => {
+                self.selected = true;
+                Value::Null
+            }
             "select.subject" => {
                 self.selected = true;
                 Value::Null
@@ -95,6 +128,7 @@ impl Host for App {
                 self.selected = false;
                 Value::Null
             }
+            "image.canvasSize" => json!({"offset": [0, 0]}),
             c if c.starts_with("layer.newAdjustmentLayer.") => self.add("Adjustment", &params),
             c if c.starts_with("layer.newFilterLayer.") => self.add("Filter", &params),
             "layer.delete" => {
@@ -113,6 +147,16 @@ impl Host for App {
     fn look(&mut self, _: View, _: u32) -> Result<Picture, String> {
         self.looks += 1;
         Ok(Picture { data: format!("look{}", self.looks), mime: "image/jpeg" })
+    }
+
+    fn stage(&mut self, scene: &Shot) -> Result<Stage, String> {
+        self.shots.push(*scene);
+        let mask = (scene.area != Area::Whole).then(|| "mask".to_string());
+        Ok(Stage { image: "photo".into(), layer_mask: mask.clone(), mask, size: (1024, 768), area: [0, 0, 400, 300] })
+    }
+
+    fn finish(&mut self, picture: &str, _: bool) -> Result<Finished, String> {
+        Ok(Finished { picture: format!("{picture}, matched"), strayed: false })
     }
 }
 
@@ -155,17 +199,24 @@ struct Scene {
     history: Vec<Value>,
     memory: Memory,
     show_me: bool,
+    studio: Studio,
 }
 
 impl Scene {
     fn new(replies: Vec<Result<Reply, ApiError>>) -> Scene {
         let model = Model { replies, bodies: Vec::new() };
-        Scene { model, app: App::new(), person: Person::default(), history: Vec::new(), memory: Memory::default(), show_me: false }
+        Scene { model, app: App::new(), person: Person::default(), history: Vec::new(), memory: Memory::default(), show_me: false, studio: Studio::default() }
     }
 
     fn ask(&mut self, text: &str) -> Outcome {
-        run_turn(Turn {
+        run_turn(self.turn(text))
+    }
+
+    fn turn<'a>(&'a mut self, text: &'a str) -> Turn<'a> {
+        Turn {
             transport: &mut self.model,
+            painter: &mut self.studio,
+            quality: Quality::Fast,
             host: &mut self.app,
             hooks: &mut self.person,
             model: "m",
@@ -173,7 +224,7 @@ impl Scene {
             text,
             history: &mut self.history,
             memory: &mut self.memory,
-        })
+        }
     }
 
     fn outputs(&self) -> Vec<String> {
@@ -334,4 +385,98 @@ fn bad_arguments_are_answered_not_fatal() {
     ]);
     assert_eq!(s.ask("hi").error, None);
     assert!(s.outputs().iter().all(|o| o.contains("Error")), "{:?}", s.outputs());
+}
+
+fn fill(prompt: &str) -> (&'static str, Value) {
+    ("ai_fill", json!({"prompt": prompt, "name": "Boat"}))
+}
+
+#[test]
+fn a_picture_is_asked_for_once_then_placed_masked_under_the_title_and_paid_for() {
+    let spot = ("select", json!({"what": "rectangle", "region": [10, 10, 30, 30]}));
+    let again = ("ai_variation", json!({"layer": 11}));
+    let mut s = Scene::new(vec![calls(&[spot, fill("a small red boat")]), calls(&[again]), says("There it is.")]);
+    s.person.agrees = true;
+    let out = s.ask("add a boat");
+    assert_eq!(s.person.asked, [(Ask::Paint, String::new())], "asked once, not for each picture");
+    assert_eq!((out.edits, out.faders.clone()), (2, vec![11]));
+    assert!((out.pictures - 0.1).abs() < 1e-9);
+    let order = &s.studio.orders[0];
+    assert!(order.prompt.contains("a small red boat") && order.mask.is_some() && order.size == (1024, 768));
+    assert_eq!((s.app.shots[0].over, s.app.shots[0].without), (Some(2), false), "the title stays out of the picture sent");
+    assert_eq!((s.app.shots[1].area, s.app.shots[1].over, s.app.shots[1].without), (Area::MaskOf(11), Some(11), true), "so does the variation it replaces");
+    let (_, placed) = s.app.ran.iter().find(|(c, _)| c == "layer.generative.place").unwrap();
+    assert_eq!((&placed["images"][0], &placed["mask"], &placed["layer"]), (&json!("painted, matched"), &json!("mask"), &json!(2)));
+    assert!(!s.app.selected);
+}
+
+#[test]
+fn a_no_makes_no_picture_and_there_is_a_most_per_request() {
+    let mut s = Scene::new(vec![calls(&[fill("a boat"), ("ai_expand", json!({"aspect": "16:9"}))]), says("ok")]);
+    s.app.selected = true;
+    s.ask("add a boat");
+    assert!(s.studio.orders.is_empty() && s.app.shots.is_empty());
+    assert!(!s.app.commands_run().contains(&"image.canvasSize"), "nothing else of it is done either");
+
+    let mut s = Scene::new(vec![calls(&vec![("ai_change_picture", json!({"prompt": "autumn", "name": "Autumn"})); MAX_PICTURES + 2]), says("ok")]);
+    s.person.agrees = true;
+    s.ask("autumn, many times");
+    assert_eq!(s.studio.orders.len(), MAX_PICTURES);
+}
+
+#[test]
+fn what_would_refuse_the_result_refuses_before_it_is_paid_for() {
+    let mut s = Scene::new(vec![
+        calls(&[("ai_variation", json!({"layer": 2}))]),
+        says("ok"),
+        calls(&[("ai_new_layer", json!({"prompt": "a star", "name": "Star"}))]),
+        says("ok"),
+    ]);
+    s.person.agrees = true;
+    s.app.layers[1]["generative"] = json!({"prompt": "x", "variations": MAX_VARIATIONS, "selected": 0});
+    s.ask("another");
+    s.app.mode = "Indexed";
+    s.ask("a star");
+    assert!(s.studio.orders.is_empty());
+    assert!(s.outputs()[0].contains("variations") && s.outputs()[1].contains("Indexed"), "{:?}", s.outputs());
+}
+
+#[test]
+fn the_canvas_grows_only_once_its_picture_is_there() {
+    let wide = calls(&[("ai_expand", json!({"aspect": "16:9"}))]);
+    let mut s = Scene::new(vec![wide.clone(), says("It was blocked."), wide, says("Done.")]);
+    s.person.agrees = true;
+    s.studio.fails = Some(ApiError::Blocked);
+    let out = s.ask("make it wide");
+    assert_eq!((out.error, out.pictures), (None, 0.0));
+    assert!(s.app.commands_run().is_empty(), "{:?}", s.app.commands_run());
+    assert!(s.outputs()[0].contains("safety rules"));
+    s.studio.fails = None;
+    s.ask("again");
+    assert_eq!(s.app.commands_run(), ["image.canvasSize", "layer.generative.place"]);
+}
+
+#[test]
+fn the_models_own_commands_cannot_lay_down_pictures_and_show_me_offers_none() {
+    let mut s = Scene::new(vec![calls(&[("run_command", json!({"command": "layer.generative.place", "params": {}}))]), says("ok")]);
+    s.person.agrees = true;
+    s.ask("x");
+    assert!(s.app.commands_run().is_empty());
+    s.show_me = true;
+    s.ask("how?");
+    assert!(!s.model.bodies.last().unwrap()["tools"].to_string().contains("ai_fill"));
+}
+
+#[test]
+fn a_tool_run_from_the_panel_needs_no_chat_model_but_the_conversation_knows() {
+    let mut s = Scene::new(vec![says("never asked")]);
+    (s.person.agrees, s.app.selected) = (true, true);
+    let (tool, args) = fill("a boat");
+    let out = run_tool(s.turn("AI Fill: a boat"), tool, &args);
+    assert_eq!((out.edits, out.problem, out.rounds), (1, None, 0));
+    assert!(s.model.bodies.is_empty());
+    assert!(json!(s.history).to_string().contains("AI Fill: a boat"));
+    s.app.selected = false;
+    let out = run_tool(s.turn("AI Fill: a boat"), tool, &args);
+    assert!(out.problem.unwrap().contains("nothing is selected"));
 }

@@ -52,8 +52,13 @@ pub enum ApiError {
     Auth,
     RateLimited(String),
     Server(u16),
-    Http { status: u16, message: String },
+    Http {
+        status: u16,
+        message: String,
+    },
     Network(String),
+    /// The image model's safety rules turned the request down.
+    Blocked,
     Cancelled,
     Protocol(String),
     Failed(String),
@@ -68,6 +73,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Server(s) => write!(f, "OpenAI had a problem (HTTP {s}). Try again in a moment."),
             ApiError::Http { status, message } => write!(f, "OpenAI refused the request (HTTP {status}): {message}"),
             ApiError::Network(e) => write!(f, "Couldn't reach OpenAI: {e}"),
+            ApiError::Blocked => write!(f, "OpenAI's safety rules blocked this picture. Describe it differently."),
             ApiError::Cancelled => write!(f, "Stopped."),
             ApiError::Protocol(e) => write!(f, "Unexpected reply from OpenAI: {e}"),
             ApiError::Failed(e) => write!(f, "OpenAI couldn't finish the reply: {e}"),
@@ -101,15 +107,18 @@ pub fn request_body(model: &str, instructions: &str, input: &[Value], tools: &[V
     })
 }
 
-/// Longest silence accepted while the model thinks or writes.
-const STALL: Duration = Duration::from_secs(180);
+/// Longest silence accepted while the model thinks, writes or paints: a picture comes in one piece.
+const STALL: Duration = Duration::from_secs(300);
 /// How often a waiting request looks at the Stop button.
 const POLL: Duration = Duration::from_millis(100);
 /// Most bytes of an error reply kept.
 const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Most bytes of a picture's reply.
+const MAX_PICTURE: usize = 64 * 1024 * 1024;
 
 /// HTTPS to the Responses API. The key is only ever put in the `Authorization` header and is
 /// scrubbed from any error text.
+#[derive(Clone)]
 pub struct HttpTransport {
     agent: ureq::Agent,
     url: String,
@@ -171,6 +180,9 @@ impl std::fmt::Debug for HttpTransport {
     }
 }
 
+/// An error of its own for a status and body, where [`status_error`] would say the wrong thing.
+pub(crate) type Refusal = fn(u16, &[u8]) -> Option<ApiError>;
+
 /// What the thread that owns the connection sends back.
 enum Chunk {
     Status(u16),
@@ -185,7 +197,7 @@ fn fetch(agent: &ureq::Agent, url: &str, key: &str, body: &[u8], tx: &SyncSender
     let sent = agent
         .post(url)
         .header("Authorization", format!("Bearer {key}"))
-        .header("Accept", "text/event-stream")
+        .header("Accept", "text/event-stream, application/json")
         .header("Content-Type", "application/json")
         .send(body);
     let reply = match sent {
@@ -297,8 +309,39 @@ impl ReplyReader {
 }
 
 impl HttpTransport {
+    /// Send `body` to `url` and wait for the reply to start; a reply that isn't 200 is an error,
+    /// worded by `refusal` where it knows better.
+    fn send(&self, url: String, body: &Value, refusal: Refusal, cancel: &AtomicBool) -> Result<Receiver<Chunk>, ApiError> {
+        let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Protocol(e.to_string()))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (agent, key) = (self.agent.clone(), self.key.clone());
+        std::thread::Builder::new()
+            .name("assistant-http".into())
+            .spawn(move || fetch(&agent, &url, &key, &bytes, &tx))
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        match next_chunk(&rx, cancel).map_err(|e| self.scrubbed(e))? {
+            Chunk::Status(200) => Ok(rx),
+            Chunk::Status(status) => Err(self.refused(status, &rx, refusal, cancel)),
+            _ => Err(ApiError::Protocol("no reply".into())),
+        }
+    }
+
+    /// Send `body` to `path`, beside the Responses endpoint, and read the whole reply.
+    pub(crate) fn exchange(&self, path: &str, body: &Value, refusal: Refusal, cancel: &AtomicBool) -> Result<Vec<u8>, ApiError> {
+        let base = self.url.rsplit_once('/').map_or(self.url.as_str(), |(base, _)| base);
+        let rx = self.send(format!("{base}/{path}"), body, refusal, cancel)?;
+        let mut reply = Vec::new();
+        while let Chunk::Data(d) = next_chunk(&rx, cancel).map_err(|e| self.scrubbed(e))? {
+            if reply.len().saturating_add(d.len()) > MAX_PICTURE {
+                return Err(ApiError::Protocol("the reply is too large".into()));
+            }
+            reply.extend_from_slice(&d);
+        }
+        Ok(reply)
+    }
+
     /// The error of a reply that isn't 200, from its body.
-    fn refused(&self, status: u16, rx: &Receiver<Chunk>, cancel: &AtomicBool) -> ApiError {
+    fn refused(&self, status: u16, rx: &Receiver<Chunk>, refusal: Refusal, cancel: &AtomicBool) -> ApiError {
         let mut body = Vec::new();
         while body.len() < MAX_ERROR_BODY {
             match next_chunk(rx, cancel) {
@@ -307,7 +350,7 @@ impl HttpTransport {
                 _ => break,
             }
         }
-        self.scrubbed(status_error(status, &body))
+        self.scrubbed(refusal(status, &body).unwrap_or_else(|| status_error(status, &body)))
     }
 
     fn scrubbed(&self, e: ApiError) -> ApiError {
@@ -323,18 +366,7 @@ impl HttpTransport {
 
 impl Transport for HttpTransport {
     fn respond(&mut self, body: &Value, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<Reply, ApiError> {
-        let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Protocol(e.to_string()))?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(64);
-        let (agent, url, key) = (self.agent.clone(), self.url.clone(), self.key.clone());
-        std::thread::Builder::new()
-            .name("assistant-http".into())
-            .spawn(move || fetch(&agent, &url, &key, &bytes, &tx))
-            .map_err(|e| ApiError::Network(e.to_string()))?;
-        match next_chunk(&rx, cancel).map_err(|e| self.scrubbed(e))? {
-            Chunk::Status(200) => {}
-            Chunk::Status(status) => return Err(self.refused(status, &rx, cancel)),
-            _ => return Err(ApiError::Protocol("no reply".into())),
-        }
+        let rx = self.send(self.url.clone(), body, |_, _| None, cancel)?;
         let mut reader = ReplyReader::default();
         while let Chunk::Data(d) = next_chunk(&rx, cancel).map_err(|e| self.scrubbed(e))? {
             reader.feed(&d, on_text).map_err(|e| self.scrubbed(e))?;

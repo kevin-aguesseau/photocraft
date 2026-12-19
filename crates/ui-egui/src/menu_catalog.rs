@@ -98,6 +98,8 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Edit"], "Clear", None, "edit.clear"),
     (&["Edit"], "---", None, "---"),
     (&["Edit"], "Search…", Some("Cmd+F"), "edit.search"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (&["Edit"], "AI Fill…", None, "edit.aiFill"),
     (&["Edit"], "---", None, "---"),
     (&["Edit"], "Check Spelling…", None, "edit.checkSpelling"),
     (&["Edit"], "Find and Replace Text…", None, "edit.findAndReplaceText"),

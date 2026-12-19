@@ -187,6 +187,10 @@ original layer's pixels are unchanged after all of them.
 
 ### Phase 2: generative editing
 
+**Status, 19 December 2026:** items 1–4, 6 and 7 are built. The check that nothing outside the mask
+changes is automatic and passes. Not yet done: judging the results on five real photos, which
+decides whether item 5 goes ahead.
+
 1. Adapt the engine and queue from PR 10903, keeping its author's credit, onto the existing
    generative layer type.
 2. Connect GPT-Image-2.6, reusing the Assistant's key.

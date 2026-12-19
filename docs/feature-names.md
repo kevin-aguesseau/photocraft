@@ -36,5 +36,7 @@ plain words and uses no other product's name for it.
 ## Assistant
 
 The chat panel that edits the open document is the **Assistant** (Window › Assistant,
-`docs/assistant.md`). Its ready-made requests are **recipes**: Clean up layers, Portrait polish and
-Social sizes. All are plain descriptions and use no other product's name.
+`docs/assistant.md`). Its ready-made requests are **recipes**: Clean up layers, Portrait polish,
+Social sizes, Product shot and Mockup. Making new pixels is **AI Fill** (Edit › AI Fill…, with
+Change, Replace and Remove); its other layers are named AI Remove, AI Background, AI Expand, AI
+Change and AI Picture, and each keeps its **variations**. All are plain descriptions and use no other product's name.

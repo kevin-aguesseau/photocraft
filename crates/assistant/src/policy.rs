@@ -20,6 +20,8 @@ pub enum Ask {
     ResizeImage,
     /// Changes the colour mode or bit depth.
     ColorMode,
+    /// Sends part of the picture to the image model, which costs more than chat.
+    Paint,
 }
 
 /// The families of commands within reach.
@@ -128,6 +130,12 @@ fn within(id: &str, entry: &str) -> bool {
 
 fn listed(id: &str, list: &[&str]) -> bool {
     list.iter().any(|e| within(id, e))
+}
+
+/// The steps the assistant's own tools take that the model can't ask for by name: going back to a
+/// state of its own turn, and laying down the pictures it had made.
+pub fn own_step(command: &str) -> bool {
+    matches!(command, "history.selectState" | "layer.generative.place" | "layer.generative.addVariation" | "layer.generative.selectVariation")
 }
 
 /// Why `command` may never run for the assistant, or `None` when it may (perhaps after asking).

@@ -16,6 +16,7 @@ use crate::menus::is_live;
 /// not headless. Without a mark, an id the desktop serves as a panel, workspace or pointer tool is
 /// `no` with `reach: window` ([`desktop_window`]); any other is `unknown`.
 pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
+    ("edit.aiFill", "no", "window", "opens the Assistant panel's AI Fill card; the result is layer.generative.place"),
     ("type.convertTextShape", "no", "window", "Type menu convert slot; engine convert ids stay for automation"),
     ("layer.newAdjustmentLayer.clarityDehaze", "no", "engine-gap", "no Clarity and dehaze adjustment kind yet; the row is greyed (#17622)"),
     ("layer.newAdjustmentLayer.grain", "no", "engine-gap", "no Grain adjustment kind yet; the row is greyed (#17622)"),

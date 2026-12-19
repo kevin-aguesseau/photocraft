@@ -98,6 +98,7 @@ pub fn definitions(show_me: bool) -> Vec<Value> {
     if !show_me {
         all.extend(looks());
         all.extend(retouching());
+        all.extend(pictures());
         all.extend(layout());
         all.extend(layers());
         all.extend(general());
@@ -207,7 +208,8 @@ fn retouching() -> Vec<Value> {
     vec![
         tool(
             "remove_selected",
-            "Remove what is selected and fill the gap from its surroundings, on a new layer. Select it first (or use the person's own selection). It continues nearby texture; it can't invent new things.",
+            "Remove what is selected and fill the gap from its surroundings, on a new layer. Free and quick, and right for small things on an even background (sky, grass, wall, sand). \
+             Select it first (or use the person's own selection). It only continues nearby texture: where something has to be made up behind it, use ai_remove.",
             json!({"grow": number("Grow the area a little first so no rim stays, in percent of the longer side (default 0.4)")}),
             &[],
         ),
@@ -219,6 +221,75 @@ fn retouching() -> Vec<Value> {
             &["spots"],
         ),
         tool("cut_out", "Hide a layer's background behind a mask that can be changed or removed later.", json!({"layer": layer()}), &["layer"]),
+    ]
+}
+
+/// The tools that have a picture made. Each costs the person money, unlike the rest.
+fn pictures() -> Vec<Value> {
+    let prompt =
+        |what: &str| text(&format!("{what} Describe what should be seen, plainly and concretely, in the person's own sense: subject, material, color, light"));
+    vec![
+        tool(
+            "ai_fill",
+            "Have the image model paint inside what is selected, on a new masked layer: add a thing, or change what is there. Select a little more than the thing needs, with room for its shadow. \
+             Costs the person money, as do all ai_ tools.",
+            json!({
+                "prompt": prompt("What to add or how to change it."),
+                "replace": json!({"type": "boolean", "description": "true: hide what is there from the model and paint something else in its place. false (default): the model sees it, for adding to it or changing its color, material or look"}),
+                "name": text("A short name for the layer"),
+            }),
+            &["prompt", "name"],
+        ),
+        tool(
+            "ai_remove",
+            "Remove what is selected and have the image model make up what was behind it, on a new layer. For larger things, or ones in front of detail. Include the thing's shadow or reflection in the selection.",
+            json!({"grow": number("Grow the area first so no rim stays, in percent of the longer side (default 0.6)")}),
+            &[],
+        ),
+        tool(
+            "ai_background",
+            "Replace the background behind the subject, on a new masked layer. It selects the background itself; with `selected` it replaces what is selected now instead.",
+            json!({"prompt": prompt("The new background."), "selected": json!({"type": "boolean", "description": "Use the selection there is, after you checked that it covers the background and not the subject"})}),
+            &["prompt"],
+        ),
+        tool(
+            "ai_expand",
+            "Make the canvas larger and have the picture continued into the new part, on a new layer. Give `aspect` for a shape, or `by` for an amount. Nothing is cut off.",
+            json!({
+                "aspect": text("Width:height, such as 16:9"),
+                "by": number("How much to add on each side it grows toward, in percent of the picture (1–100)"),
+                "toward": choice(&["all", "left", "right", "up", "down"], "Where the new part goes (default all)"),
+                "prompt": text("What should be in the new part, only if the person said"),
+            }),
+            &[],
+        ),
+        tool(
+            "ai_change_picture",
+            "Have the image model redraw the whole picture, on a new layer over it: another season, time of day, weather, style, or the design shown on a product. \
+             It redraws everything, so fine detail and faces can shift: for color and light alone use adjust.",
+            json!({"prompt": prompt("How the whole picture should change."), "name": text("A short name for the layer")}),
+            &["prompt", "name"],
+        ),
+        tool(
+            "ai_new_layer",
+            "Have the image model make a new, separate thing on a layer of its own, cut out: an illustration, an icon, an object to place freely. To make something belong in the photo, use ai_fill instead.",
+            json!({
+                "prompt": prompt("The thing."),
+                "name": text("A short name for the layer"),
+                "cut_out": json!({"type": "boolean", "description": "On a transparent background (default true); false for a full rectangular picture"}),
+                "shape": choice(&["square", "wide", "tall"], "The picture's shape (default square)"),
+                "width": number("Percent of the canvas width (default 40)"),
+                "place": choice(&["top left", "top", "top right", "left", "center", "right", "bottom left", "bottom", "bottom right"], "Where it goes"),
+                "at": numbers("[x, y] for its centre in percent, instead of `place`"),
+            }),
+            &["prompt", "name"],
+        ),
+        tool(
+            "ai_variation",
+            "A layer the image model made keeps all its variations. `show` switches to one there is, free of charge; without `show` it makes another one, with a new `prompt` if you give one.",
+            json!({"layer": layer(), "show": number("The variation's number, from 1"), "prompt": text("Only to ask for something a little different")}),
+            &["layer"],
+        ),
     ]
 }
 
