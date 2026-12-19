@@ -996,6 +996,9 @@ pub mod blur_pins;
 pub mod brush_preset_dialog;
 #[cfg(test)]
 mod brush_preset_dialog_defaults_tests;
+pub(crate) mod by_description;
+#[cfg(test)]
+mod by_description_tests;
 pub mod caf_ui;
 #[cfg(test)]
 mod calculations_layout_tests;

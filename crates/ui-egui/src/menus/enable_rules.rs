@@ -181,7 +181,7 @@ pub fn disabled_for(doc: &Document, active: Option<&Layer>, id: &str) -> bool {
         return true;
     }
     // Quick Mask greys the Select menu's image-based selections (#17794).
-    if doc.quick_mask.is_some() && matches!(id, "select.colorRange" | "select.focusArea" | "select.subject" | "select.sky") {
+    if doc.quick_mask.is_some() && matches!(id, "select.colorRange" | "select.focusArea" | "select.subject" | "select.sky" | "select.byDescription") {
         return true;
     }
     let Some(l) = active else { return false };
@@ -282,7 +282,7 @@ pub fn refusal(app: &crate::PhotocraftApp, id: &str, params: &serde_json::Value)
     }
     let st = app.session.active()?;
     // Quick Mask refuses the Select menu's image-based selections, as `disabled_for` greys them (#17794).
-    if st.doc.quick_mask.is_some() && matches!(id, "select.colorRange" | "select.focusArea" | "select.subject" | "select.sky") {
+    if st.doc.quick_mask.is_some() && matches!(id, "select.colorRange" | "select.focusArea" | "select.subject" | "select.sky" | "select.byDescription") {
         return Some(tl!("This selection isn't available in Quick Mask mode. Leave Quick Mask first.").into());
     }
     several_layers_block(&st.doc, st.selected_layers(), id).then(|| {

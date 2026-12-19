@@ -141,14 +141,25 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         (sample_all, refine, canvas, area)
     };
     let view_before = crate::channel_cmds::view_before_step(s);
+    let finder = s.finder();
     crate::jobs::edit_job_then(
         s,
         "Remove Background",
         move |doc, _, ctx| {
             // Cancel reaches the min cuts inside Select Subject, so Esc doesn't wait for them.
-            let found = ctx
-                .stage(0.1, 0.6, "Finding subject", |ctl| with_doc_sampler(doc, Some(id), sample_all, |smp, doc| find_subject(doc, id, smp, area, canvas, ctl)))
-                .map_err(|_| EngineError::Cancelled)?;
+            let known = finder
+                .as_deref()
+                .map(|finder| with_doc_sampler(doc, Some(id), sample_all, |smp, _| crate::named_cmds::find_subject(finder, smp, area, ctx, (0.0, 0.55))));
+            let found = match known {
+                Some(Err(EngineError::Cancelled)) => return Err(EngineError::Cancelled),
+                // Its edge is fitted to the pixels already.
+                Some(Ok(Some(region))) => Some((region, true)),
+                _ => ctx
+                    .stage(0.1, 0.6, "Finding subject", |ctl| {
+                        with_doc_sampler(doc, Some(id), sample_all, |smp, doc| find_subject(doc, id, smp, area, canvas, ctl))
+                    })
+                    .map_err(|_| EngineError::Cancelled)?,
+            };
             let (region, exact) = found.ok_or_else(|| EngineError::Other("no subject found".into()))?;
             let mut surface = matting::region_surface(&region);
             if ctx.cancelled() {

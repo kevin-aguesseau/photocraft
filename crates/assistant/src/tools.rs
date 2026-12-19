@@ -133,12 +133,15 @@ fn looks() -> Vec<Value> {
         tool(
             "select",
             "Select part of the picture for the next tool. Comes back with the picture, what is selected tinted red: check it before using it.\n\
+             thing: whatever `name` says, such as \"hair\", \"red car\" or \"window\"; the first choice for anything that has a name, with `which` when there are several. \
              subject: the main person or thing; background: everything but the subject; sky; object: the thing inside `region` or at `point`; \
              color: everything close to `color`; reds, yellows, greens, cyans, blues, magentas, highlights, midtones, shadows, skin: by tone; \
              rectangle or ellipse: `region`; polygon: `points`; everything; nothing; opposite: swap selected and not.",
             json!({
-                "what": choice(&["subject", "background", "sky", "object", "color", "reds", "yellows", "greens", "cyans", "blues", "magentas", "highlights", "midtones",
+                "what": choice(&["thing", "subject", "background", "sky", "object", "color", "reds", "yellows", "greens", "cyans", "blues", "magentas", "highlights", "midtones",
                     "shadows", "skin", "rectangle", "ellipse", "polygon", "everything", "nothing", "opposite"], "What to select"),
+                "name": text("For `thing`: what it is in one to four English words, in the singular, without its place: \"red car\", \"person in a blue coat\". \"woman's hair\" is the hair of the most prominent woman"),
+                "which": choice(&["all", "left", "right", "top", "bottom", "middle", "biggest", "smallest"], "For `thing`: which one, by its place in the picture (default all)"),
                 "region": numbers(PERCENT_RECT),
                 "point": numbers("[x, y] in percent of the canvas"),
                 "points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Corners [[x, y], …] in percent"}),

@@ -617,6 +617,9 @@ fn main() -> eframe::Result {
         photocraft_engine::installed_profiles::set_user_dir(Some(dir.join("Profiles")));
     }
 
+    #[cfg(feature = "sam3")]
+    photocraft_automation::named::install(services::config_dir().as_deref());
+
     attach_log_file(logger);
 
     // The saved preferences the launch needs before the window opens, read once without opening

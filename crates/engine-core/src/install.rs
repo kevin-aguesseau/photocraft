@@ -45,6 +45,7 @@ const TABLES: &[Table] = &[
     ("float_cmds", crate::float_cmds::specs),
     ("vector_cmds", crate::vector_cmds::specs),
     ("smartselect_cmds", crate::smartselect_cmds::specs),
+    ("named_cmds", crate::named_cmds::specs),
     ("cutout_cmds", crate::cutout_cmds::specs),
     ("symmetry_cmds", crate::symmetry_cmds::specs),
     ("edit_cmds", crate::edit_cmds::specs),
@@ -152,6 +153,7 @@ pub fn register(install: &mut Install) {
     // image
     install.slot::<SubjectCache>();
     install.slot::<crate::smartselect_cmds::ObjectFinderCache>();
+    install.slot::<crate::named_cmds::FinderSlot>();
     // files
     install.slot::<crate::actions_cmds::ActionState>();
     install.slot::<Option<crate::print_cmds::Spooler>>();

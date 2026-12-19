@@ -6,6 +6,8 @@ use super::{Done, Output, PREVIEW_SIDE, Toolbox, View, done, new_layer, numbers,
 use crate::document::{Document, Layer};
 use crate::tools::{ADJUSTMENTS, EFFECTS};
 
+const NOTHING: &str = "nothing matched; try another name or another way to select it";
+
 fn longer(doc: &Document) -> f64 {
     doc.width.max(doc.height)
 }
@@ -30,6 +32,14 @@ fn selecting(doc: &Document, what: &str, mode: &str, args: &Value) -> Result<(&'
         Ok(json!({"x": x as i64, "y": y as i64, "width": w as i64, "height": h as i64, "ellipse": ellipse, "mode": mode}))
     };
     Ok(match what {
+        "thing" => {
+            let name = args["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("which thing? Give its `name`")?;
+            let mut p = json!({"name": name, "mode": mode});
+            if let Some(which) = args["which"].as_str() {
+                p["at"] = json!(which);
+            }
+            ("select.byDescription", p, false)
+        }
         "subject" => ("select.subject", json!({"sampleAllLayers": true, "mode": mode}), false),
         "background" if mode == "replace" => ("select.subject", json!({"sampleAllLayers": true}), true),
         "background" => return Err("`background` only replaces the selection; combine `subject` with subtract or intersect instead".into()),
@@ -101,7 +111,11 @@ impl Toolbox<'_> {
         }
         let mode = args["combine"].as_str().unwrap_or("replace");
         let (command, params, swap) = selecting(&doc, what, mode, args)?;
-        self.run(command, params)?;
+        let result = self.run(command, params)?;
+        // The selection there was is still there: it isn't what was asked for.
+        if result["changed"] == false {
+            return Err(format!("{NOTHING}. The selection is as it was"));
+        }
         if swap {
             self.run("select.inverse", json!({}))?;
         }
@@ -115,10 +129,16 @@ impl Toolbox<'_> {
         let now = self.document()?;
         self.selected_here = now.has_selection;
         if !now.has_selection {
-            return Err("nothing matched, so nothing is selected; try another way to select it".into());
+            return Err(NOTHING.into());
         }
         let picture = self.host.look(View::Selection, PREVIEW_SIDE).ok();
-        Ok(Output { value: json!({"selected": now.selection.map(|b| now.percent(b)), "note": "red shows what is selected"}), picture, error: None })
+        let mut value = json!({"selected": now.selection.map(|b| now.percent(b)), "note": "red shows what is selected"});
+        // Several of them: where each is, to choose by `which`.
+        if let Some(found) = result["matches"].as_array().filter(|m| m.len() > 1) {
+            let place = |m: &Value| numbers::<4>(&m["bounds"]).map(|b| json!({"at": now.percent(b), "selected": m["selected"]}));
+            value["found"] = found.iter().take(12).filter_map(place).collect();
+        }
+        Ok(Output { value, picture, error: None })
     }
 
     pub(super) fn grow_selection(&mut self, pixels: f64) -> Result<(), String> {

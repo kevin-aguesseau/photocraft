@@ -7,10 +7,12 @@ license.workspace = true
 build = "build.rs"
 
 [features]
-default = ["gpu"]
+default = ["gpu", "sam3"]
 # Open HEIC/HEIF photos (the optional craft-heif crate). Not default so distributors choose
 # it; official builds (CI, packaging/, release) build with `--features heif`.
 heif = ["photocraft-codecs/heif"]
+# Select › By Description with SAM 3 (Rust only; the model's files are the person's own).
+sam3 = ["photocraft-automation/sam3"]
 # Optional native GPU rendering backend, enabled by default in native CLI builds.
 gpu = ["photocraft-automation/gpu"]
 

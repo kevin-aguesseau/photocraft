@@ -475,6 +475,7 @@ select.similar
 select.lasso
 select.magneticLasso
 select.sky
+select.byDescription
 select.isolateLayers
 select.transformSelection
 paint.bucket

@@ -12,6 +12,9 @@ build has no panel.
 - One request is one step in History. **Undo edit** takes it back, **Strength** dials it, **Hold to
   compare** shows the image from before. These last until something else changes the document.
 - If the person edits the document during a request, its changes stay separate steps.
+- With the SAM 3 model on the computer it selects things by name ("her hair", "the red car"), see
+  `docs/select-by-description.md`. That search runs locally. Without the model it selects the
+  subject, the sky, colours, tones and shapes.
 - Recipes: Clean up layers, Portrait polish, Social sizes, Product shot, Mockup.
 
 ## New pictures

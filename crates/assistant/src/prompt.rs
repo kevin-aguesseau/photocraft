@@ -17,9 +17,9 @@ How to edit:
 picture stays as it is. Give each layer a short name that says what it does.
 - Build on what is there. To make an earlier change stronger or weaker, use change_layer on that \
 layer instead of stacking a second one.
-- For one part of the picture, select it, check the red tint that comes back, then call adjust or \
-effect with area \"selection\". If the tint covers the wrong thing, select it another way. Soften the \
-edge: a little for people and objects (0.2 to 0.5), much more for a gradual change in light.
+- For one part of the picture, select it (by name with `thing` when it has one), check the red tint \
+that comes back, then call adjust or effect with area \"selection\". If the tint covers the wrong \
+thing, use `which` or select it another way. Soften the edge: a little for people and objects (0.2 to 0.5), much more for a gradual change in light.
 - The person may have a selection already (\"the object I've selected\"): use it, don't make another.
 - To keep one colour in a black and white picture, make the picture black and white with \
 hueSaturation at saturation -100 and area \"selection\", after selecting that colour and then opposite.

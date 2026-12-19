@@ -124,6 +124,12 @@ impl Host for App {
                 self.selected = true;
                 Value::Null
             }
+            "select.byDescription" => {
+                let found = params["name"] != "unicorn";
+                self.selected |= found;
+                let one = |x: i32, on: bool| json!({"bounds": [x, 30, 40, 60], "selected": on});
+                json!({"changed": found, "matches": if found { vec![one(0, false), one(200, true)] } else { vec![] }})
+            }
             "select.deselect" => {
                 self.selected = false;
                 Value::Null
@@ -328,6 +334,21 @@ fn a_masked_edit_uses_up_its_selection_but_the_persons_own_stays() {
     let mut s = Scene::new(vec![calls(&[light("selection")]), says("ok")]);
     s.ask("darken the selection");
     assert!(s.outputs()[0].contains("nothing is selected"));
+}
+
+/// Things are selected by name, the answer says where each one is, and a miss is an error even when
+/// something was selected before.
+#[test]
+fn things_are_selected_by_name() {
+    let tree = ("select", json!({"what": "thing", "name": "tree", "which": "right"}));
+    let mut s = Scene::new(vec![calls(&[tree, ("select", json!({"what": "thing", "name": "unicorn"}))]), says("ok")]);
+    s.ask("select the tree on the right, and the unicorn");
+    let asked = s.app.ran.iter().find(|(c, _)| c == "select.byDescription").unwrap();
+    assert_eq!(asked.1, json!({"name": "tree", "mode": "replace", "at": "right"}));
+    let out = s.outputs();
+    let places = out[0].replace('\\', "");
+    assert!(places.contains(r#""found":[{"at":[0.0,10.0,10.0,20.0],"selected":false}"#), "{places}");
+    assert!(out[1].contains("nothing matched"), "{}", out[1]);
 }
 
 #[test]

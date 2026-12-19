@@ -1,7 +1,8 @@
 //! Select › Sky, Select › Isolate Layers and Select › Transform Selection.
 //!
-//! * `select.sky` runs the classical sky segmentation of `photocraft_algo::segment::sky` on the
-//!   composite (or the active layer) and combines it with the selection.
+//! * `select.sky` asks the session's finder ([`crate::named_cmds`]) when there is one, else runs the
+//!   classical sky segmentation of `photocraft_algo::segment::sky`, on the composite (or the active
+//!   layer), and combines it with the selection.
 //! * `select.isolateLayers` toggles the Layers panel filter's Selected type (#10882): it takes the
 //!   selected layers as the set that type lists ([`crate::DocState::isolated_layers`], view state).
 //! * `select.transformSelection` transforms the selection outline/mask only (not pixels): a
@@ -9,8 +10,7 @@
 //!   reference point, or a warp (same params as `edit.transform.warp`).
 
 use photocraft_algo::segment::sky::{self, SkyParams};
-use photocraft_algo::segment::{Sampler, SurfaceSampler};
-use photocraft_algo::selection::{SelectionMode, combine_region};
+use photocraft_algo::selection::{Region, SelectionMode};
 use photocraft_algo::transform::{Homography, Interp};
 use photocraft_algo::warp::{Fold, warp_mesh_gray_checked};
 use photocraft_doc::{Document, LayerId};
@@ -18,6 +18,9 @@ use photocraft_geom::Rect;
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
+use crate::jobs::JobCtx;
+use crate::named_cmds::find_sky;
+use crate::smartselect_cmds::{apply, mode, with_doc_sampler};
 use crate::{DocState, EngineError, Result, Session};
 
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
@@ -36,41 +39,42 @@ fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
 
-struct CompositeSampler<'a>(&'a Document);
-
-impl Sampler for CompositeSampler<'_> {
-    fn rgba(&self, r: Rect) -> Vec<[f32; 4]> {
-        photocraft_compose::render(self.0, r).into_px()
-    }
-}
-
 // ---------------------------------------------------------------- Sky
 
 fn select_sky(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let doc = d.doc.clone();
+    let (doc, layer) = (d.doc.clone(), d.active_layer);
     let canvas = doc.bounds();
     let params = SkyParams { threshold: f(p, "threshold", 50.0) as f32, softness: f(p, "softness", 50.0) as f32 };
     let all = p.get("sampleAllLayers").and_then(Value::as_bool).unwrap_or(true);
-    let layer = d.active_layer.and_then(|id| doc.layer(id)).and_then(|l| l.surface());
-    let region = match (all, layer) {
-        (false, Some(surf)) => sky::select_sky(&SurfaceSampler(surf), canvas, params),
-        _ => sky::select_sky(&CompositeSampler(&doc), canvas, params),
-    };
-    let m = p.get("mode").and_then(Value::as_str).unwrap_or("replace");
-    let m = SelectionMode::parse(if m == "new" { "replace" } else { m });
+    let m = mode(p, "replace");
+    let by_colour = move |doc: &Document| with_doc_sampler(doc, layer, all, |smp, _| sky::select_sky(smp, canvas, params));
+    // Threshold and Softness belong to the method that goes by colour and texture.
+    if p.get("threshold").is_none()
+        && p.get("softness").is_none()
+        && let Some(finder) = s.finder()
+    {
+        let work = move |ctx: &JobCtx| match with_doc_sampler(&doc, layer, all, |smp, _| find_sky(&*finder, smp, canvas, ctx)) {
+            Err(EngineError::Other(_)) => Ok(by_colour(&doc)),
+            found => found,
+        };
+        return crate::jobs::run(s, "Select Sky", true, work, move |s, region| sky_selected(s, canvas, region, m));
+    }
+    let region = by_colour(&doc);
+    sky_selected(s, canvas, region, m)
+}
+
+fn sky_selected(s: &mut Session, canvas: Rect, region: Option<Region>, m: SelectionMode) -> Result<Value> {
     let Some(region) = region else {
         // Photoshop reports "No sky was detected" and leaves the selection alone.
-        return Ok(json!({ "selected": doc.selection.is_some(), "changed": false, "coverage": 0.0, "message": "No sky was detected" }));
+        let selected = s.active().is_some_and(|d| d.doc.selection.is_some());
+        return Ok(json!({ "selected": selected, "changed": false, "coverage": 0.0, "message": "No sky was detected" }));
     };
     let total: f64 = region.mask.iter().map(|v| f64::from(*v) / 255.0).sum();
     let coverage = total / (canvas.width() as f64 * canvas.height() as f64).max(1.0);
-    let b = region.bbox;
-    let selected = s.edit("Select Sky", |doc, _| {
-        doc.selection = combine_region(doc.selection.as_ref(), Some(&region), m);
-        Ok(doc.selection.is_some())
-    })?;
-    Ok(json!({ "selected": selected, "changed": true, "coverage": coverage, "bounds": [b.x0, b.y0, b.width() as i32, b.height() as i32] }))
+    let mut out = apply(s, "Select Sky", Some(&region), m)?;
+    out["coverage"] = json!(coverage);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- Isolate Layers

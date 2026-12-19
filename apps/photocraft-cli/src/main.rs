@@ -6,6 +6,12 @@ fn main() {
     // The git commit of a dev build's checkout, for `--version` (build.rs, #5247). Before `run`:
     // clap reads the version string once.
     photocraft_engine::build_info::set_checkout(option_env!("PHOTOCRAFT_CHECKOUT_SHA"));
+    #[cfg(feature = "sam3")]
+    {
+        let exe = std::env::current_exe().ok();
+        let settings = photocraft_automation::app_dirs::resolve(|k| std::env::var_os(k), exe.as_deref().and_then(std::path::Path::parent));
+        photocraft_automation::named::install(settings.dir.as_deref());
+    }
     // `args_os`, not `args`: a non-Unicode argument (a Latin-1 file name on Linux) must reach clap,
     // not panic before anything is printed (issue #1108).
     let code = photocraft_cli::run(std::env::args_os().skip(1), &mut std::io::stdout(), &mut std::io::stderr());

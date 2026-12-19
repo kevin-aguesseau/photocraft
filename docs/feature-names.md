@@ -40,3 +40,8 @@ The chat panel that edits the open document is the **Assistant** (Window › Ass
 Social sizes, Product shot and Mockup. Making new pixels is **AI Fill** (Edit › AI Fill…, with
 Change, Replace and Remove); its other layers are named AI Remove, AI Background, AI Expand, AI
 Change and AI Picture, and each keeps its **variations**. All are plain descriptions and use no other product's name.
+
+## By Description
+
+Select › By Description… selects what a few words name (`docs/select-by-description.md`). The name
+describes the feature in plain words and uses no other product's name for it.

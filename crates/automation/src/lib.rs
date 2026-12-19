@@ -27,6 +27,8 @@ mod error_code;
 pub mod files;
 pub mod headless;
 pub mod live;
+#[cfg(all(feature = "sam3", not(target_arch = "wasm32")))]
+pub mod named;
 pub mod rpc;
 pub mod security;
 pub mod server;

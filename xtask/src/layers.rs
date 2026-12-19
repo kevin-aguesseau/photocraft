@@ -45,6 +45,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("adobe-assets", Class::Standalone),
     // The chat agent behind the Assistant panel; the app reaches it through a trait.
     ("assistant", Class::Standalone),
+    // Finding things by name: the engine's interface, and the model behind a feature the apps turn on.
+    ("segment", Class::Standalone),
     ("doc", Class::Layer(1)),
     ("ops", Class::Layer(2)),
     ("paint", Class::Layer(2)),

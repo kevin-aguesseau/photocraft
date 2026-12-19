@@ -207,6 +207,8 @@ decides whether item 5 goes ahead.
 
 ### Phase 3: select anything by name
 
+**Status, 19 December 2026:** built; see `docs/select-by-description.md`.
+
 1. Run SAM 3 on this Mac's graphics chip, reading the copy LightCraft already downloaded (3.4 GB).
 2. Add "select by description", and use it for Subject and Sky when the model is present.
 3. Show progress and Cancel, the gap noted in LightCraft's backlog.

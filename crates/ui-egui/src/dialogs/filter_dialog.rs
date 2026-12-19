@@ -327,6 +327,7 @@ pub fn has_dialog(command: &str) -> bool {
                 | "layer.layerStyle.globalLight"
                 | "edit.definePattern"
                 | "select.convertToShape"
+                | "select.byDescription"
                 | "layer.new.artboardFromLayers"
         ))
         && photocraft_engine::commands::find(command).is_some_and(|c| !Param::parse_list(c.params).is_empty())
@@ -966,6 +967,9 @@ fn dialog_title(command: &str, label: &str) -> Label {
     if command == "layer.new.artboardFromLayers" {
         return Label::from(tl!("New Artboard from Layers"));
     }
+    if command == super::by_description::COMMAND {
+        return Label::from(tl!("Select by Description"));
+    }
     if command == super::rotate_canvas_ui::COMMAND { super::rotate_canvas_ui::title() } else { title_of(label) }
 }
 
@@ -1550,6 +1554,7 @@ pub(crate) fn check(app: &mut PhotocraftApp, result: &ParamResult) -> Result<(),
     let destination = crate::dialogs::params::captured(app, &result.key);
     let fields = fields_map(&result.fields);
     crate::dialogs::define_name::check(app, &result.key, &fields)?;
+    crate::dialogs::by_description::check(&result.key, &fields)?;
     validate_match_color_destination(app, &result.key, &destination, &fields).map_err(Label::from)?;
     let params = command_params(&result.key, &result.fields);
     validate_lens_blur_document(app, &result.key, &destination, params.get("depthMap").and_then(Value::as_str)).map_err(Label::from)?;

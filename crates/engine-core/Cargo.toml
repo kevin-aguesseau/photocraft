@@ -38,6 +38,8 @@ photocraft-text = { workspace = true }
 # its index, the user's download setting and verified installs. Already a dependency of photocraft-text.
 craft-font-manager = { workspace = true }
 photocraft-vector = { workspace = true }
+# Finding things by name: the interface only; the apps bring the model (its `sam3` feature).
+photocraft-segment = { workspace = true }
 photocraft-io = { workspace = true }
 craft-xml = { workspace = true }
 craft-psd = { workspace = true }

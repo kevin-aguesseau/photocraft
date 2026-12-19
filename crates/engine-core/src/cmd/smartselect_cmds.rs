@@ -39,7 +39,7 @@ fn f(p: &Value, k: &str, d: f32) -> f32 {
 fn b(p: &Value, k: &str, d: bool) -> bool {
     p.get(k).and_then(Value::as_bool).unwrap_or(d)
 }
-fn mode(p: &Value, default: &str) -> SelectionMode {
+pub(crate) fn mode(p: &Value, default: &str) -> SelectionMode {
     let m = p.get("mode").and_then(Value::as_str).unwrap_or(default);
     SelectionMode::parse(if m == "new" { "replace" } else { m })
 }
@@ -125,7 +125,7 @@ fn pixels_targeted(s: &Session) -> bool {
 /// caller gets `changed: false`, whatever the mode. (Select Subject and Object Selection run
 /// heuristics that often find nothing on busy photos; clearing the selection then looks like
 /// a dead button.)
-fn apply(s: &mut Session, label: &str, region: Option<&Region>, m: SelectionMode) -> Result<Value> {
+pub(crate) fn apply(s: &mut Session, label: &str, region: Option<&Region>, m: SelectionMode) -> Result<Value> {
     if region.is_none() {
         // Nothing found: leave the selection (and history) alone.
         let selected = s.active().ok_or(EngineError::NoDocument)?.doc.selection.is_some();
@@ -1232,11 +1232,35 @@ fn select_subject(s: &mut Session, p: &Value) -> Result<Value> {
         c.region.clone()
     } else {
         let doc = std::sync::Arc::clone(&d.doc);
+        if let Some(finder) = s.finder() {
+            let (layer, m) = (d.active_layer, mode(p, "replace"));
+            let pixels = doc.clone();
+            let work = move |ctx: &crate::jobs::JobCtx| {
+                with_doc_sampler(&pixels, layer, all_layers, |smp, doc| match crate::named_cmds::find_subject(&*finder, smp, doc.bounds(), ctx, (0.0, 0.95)) {
+                    Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+                    Ok(Some(region)) => Ok(Some(region)),
+                    // Something it has no name for, or it failed: what stands out, as without it.
+                    Ok(None) | Err(_) => {
+                        ctx.stage(0.95, 1.0, "Finding subject", |ctl| subject::select_subject_with(smp, doc.bounds(), ctl)).map_err(|_| EngineError::Cancelled)
+                    }
+                })
+            };
+            return crate::jobs::run(s, "Select Subject", true, work, move |s, region| {
+                let region = region.map(std::sync::Arc::new);
+                *s.slot_or_default_mut::<SubjectCache>() =
+                    SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
+                subject_selected(s, region.as_deref(), m)
+            });
+        }
         let region = with_doc_sampler(&doc, d.active_layer, all_layers, |smp, doc| subject::select_subject(smp, doc.bounds())).map(std::sync::Arc::new);
         *s.slot_or_default_mut::<SubjectCache>() = SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
         region
     };
-    let out = apply(s, "Select Subject", region.as_deref(), mode(p, "replace"))?;
+    subject_selected(s, region.as_deref(), mode(p, "replace"))
+}
+
+fn subject_selected(s: &mut Session, region: Option<&Region>, m: SelectionMode) -> Result<Value> {
+    let out = apply(s, "Select Subject", region, m)?;
     // Follow the document past the selection edit just made (same pixels), so a short history
     // dropping the older state doesn't turn the next repeat into a miss.
     let cache = s.slot_or_default::<SubjectCache>();

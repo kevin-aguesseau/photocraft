@@ -912,6 +912,7 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
             app.ui.status_error = false;
             crate::dialogs::batch_result(app, result);
         }
+        JobOutcome::Done(ref result) if crate::dialogs::by_description::landed(app, &e.command, &e.label, result) => {}
         JobOutcome::Done(ref result) => {
             app.sync_views();
             crate::view_cmds::dialogs::photomerge_landed(app, &e.command, result);

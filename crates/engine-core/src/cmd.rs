@@ -126,6 +126,7 @@ pub mod mask_view_cmds;
 pub mod migrate_cmds;
 pub mod mode_cmds;
 pub mod multichannel_cmds;
+pub mod named_cmds;
 #[cfg(test)]
 mod new_document_history_name_tests;
 mod ops;
