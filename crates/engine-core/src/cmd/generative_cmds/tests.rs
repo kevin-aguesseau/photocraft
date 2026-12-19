@@ -100,6 +100,23 @@ fn a_relit_result_is_matched_and_changes_nothing_outside_its_mask() {
 }
 
 #[test]
+fn a_shadow_painted_into_a_wide_soft_edge_stays() {
+    let mut s = session();
+    s.execute("select.modify.feather", json!({"radius": 40})).unwrap();
+    let (sent, _) = ready(&s, false);
+    let (w, shown) = pixels_of(&sent.image);
+    let (_, mask) = pixels_of(&sent.mask.unwrap());
+    let dark = |i: usize| (20..250).contains(&mask[i][3]);
+    let came = picture(w, w, |x, y| {
+        let i = (y * w + x) as usize;
+        if dark(i) { shown[i].map(|c| c / 4).map(|c| c.max(1)) } else { shown[i] }.map(|c| c.saturating_add(10))
+    });
+    let (_, got) = pixels_of(&finish(&came, &sent.reference, true).unwrap().0);
+    let light = |px: &[[u8; 4]]| (0..px.len()).filter(|&i| dark(i)).map(|i| u64::from(px[i][1])).sum::<u64>();
+    assert!(light(&got) * 2 < light(&shown), "{} of {}", light(&got), light(&shown));
+}
+
+#[test]
 fn a_restyled_or_misshapen_result_is_not_forced_onto_the_picture() {
     let (sent, _) = ready(&session(), true);
     let other = picture(SIZE.0, SIZE.1, |x, _| if x % 64 < 32 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });

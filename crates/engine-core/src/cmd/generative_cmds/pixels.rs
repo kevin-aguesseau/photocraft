@@ -428,6 +428,13 @@ pub enum Joined {
     TooDifferent,
 }
 
+/// How much each pixel should have stayed as it was. A soft edge is open to change too: a shadow
+/// painted there is not drift. Only when nothing else is left does its faint part count.
+fn kept(coverage: &[f32]) -> Vec<f32> {
+    let clear: Vec<f32> = coverage.iter().map(|&c| if c > 0.0 { 0.0 } else { 1.0 }).collect();
+    if clear.iter().map(|&o| f64::from(o)).sum::<f64>() >= ENOUGH { clear } else { coverage.iter().map(|c| 1.0 - c.clamp(0.0, 1.0)).collect() }
+}
+
 /// The mean difference (0..1) between `px` (RGBA at the reference size) and the original outside
 /// the selection, weighted by how far outside each pixel is; `None` when too little is outside.
 fn outside_drift(px: &[f32], r: &Reference) -> Option<f64> {
@@ -435,7 +442,8 @@ fn outside_drift(px: &[f32], r: &Reference) -> Option<f64> {
     if px.len() != n * 4 || r.original.len() != n * 3 || r.coverage.len() != n {
         return None;
     }
-    let outside = |i: usize| f64::from(1.0 - r.coverage[i].clamp(0.0, 1.0));
+    let kept = kept(&r.coverage);
+    let outside = |i: usize| f64::from(kept[i]);
     let weight: f64 = (0..n).map(outside).sum();
     if weight < ENOUGH {
         return None;
@@ -452,7 +460,7 @@ fn outside_drift(px: &[f32], r: &Reference) -> Option<f64> {
 /// what is left at the edge carried smoothly inward by push-pull. `px` is RGBA (0..1) at the reference size. Says whether it ran.
 fn match_surroundings(px: &mut [f32], r: &Reference) -> Joined {
     let (w, h) = (r.w as usize, r.h as usize);
-    let mut outside: Vec<f32> = r.coverage.iter().map(|c| 1.0 - c.clamp(0.0, 1.0)).collect();
+    let mut outside = kept(&r.coverage);
     let Some(drift) = outside_drift(px, r) else { return Joined::NothingToMatch };
     // A result that doesn't resemble the original around the selection (reframed, restyled) is
     // left alone rather than forced onto it.
