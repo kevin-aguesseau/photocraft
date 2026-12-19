@@ -12,11 +12,12 @@ use std::hash::{Hash, Hasher};
 use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
 use craft::ui::display::{Kbd, Text};
 use craft::ui::layout::RowAlign;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout_components::Row;
 use craft::ui::rails::ToolTips;
 use craft::ui::style::TypeRole;
 
 use super::super::tool_commands::command_of;
+use super::tip_card::TipCard;
 use super::{PhotocraftApp, Tool};
 
 /// The toolbar's tool cards for one pass.
@@ -44,7 +45,7 @@ impl ToolTips<Tool> for ToolCards {
 
     fn show(&self, tool: &Tool, ui: &mut egui::Ui) {
         let Some((name, about)) = card(*tool) else { return };
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+        TipCard::new().show(ui, |ui, _| {
             Row::new().gap(Gap::Inline).align(RowAlign::Center).show(ui, |ui, _| {
                 Text::new(name.to_owned()).role(TypeRole::BodyStrong).show(ui);
                 // The key that selects the tool now, as the plain label shows it; a tool with no key shows none.

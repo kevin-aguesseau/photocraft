@@ -72,6 +72,33 @@ fn rich_tooltips_show_the_card_in_place_of_the_plain_label() {
     assert!(!texts.iter().any(|t| t == PLAIN), "the plain label gives way to the card: {texts:?}");
 }
 
+/// Without a box of its own the card's words stand over the toolbar and the image.
+#[test]
+fn the_card_stands_on_a_box_of_its_own() {
+    let mut h = toolbar(json!({}));
+    hover_brush(&mut h);
+    let mut shapes = Vec::new();
+    for clipped in &h.output().shapes {
+        leaf_shapes(&clipped.shape, &mut shapes);
+    }
+    let text = |wanted: &str| {
+        let found = shapes.iter().enumerate().find_map(|(i, shape)| match shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => Some((i, text.visual_bounding_rect())),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("{wanted} is drawn"))
+    };
+    let (name, about) = (text(NAME), text(ABOUT));
+    let behind = shapes[..name.0.min(about.0)].iter().any(|shape| match shape {
+        // The toolbar's own surface, which starts in the corner, is no box.
+        egui::Shape::Rect(rect) => {
+            !rect.rect.contains(Pos2::ZERO) && rect.fill.is_opaque() && rect.rect.contains_rect(name.1) && rect.rect.contains_rect(about.1)
+        }
+        _ => false,
+    });
+    assert!(behind, "an opaque box is painted behind the words");
+}
+
 #[test]
 fn rich_tooltips_off_shows_the_plain_label() {
     let mut h = toolbar(json!({"notifications.richTooltips": false}));

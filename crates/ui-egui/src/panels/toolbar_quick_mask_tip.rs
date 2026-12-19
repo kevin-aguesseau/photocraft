@@ -5,12 +5,12 @@
 
 use std::hash::{Hash, Hasher};
 
-use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
+use craft::ui::contract::{Show as _, ShowContainer as _};
 use craft::ui::display::Text;
-use craft::ui::layout_components::Stack;
 use craft::ui::rails::ToolTips;
 use serde_json::json;
 
+use super::tip_card::TipCard;
 use super::{PhotocraftApp, QUICK_MASK, QuickMaskState, run_quick_mask};
 
 /// The tip body for one pass: the texts are resolved here, so the body only draws.
@@ -40,7 +40,7 @@ impl ToolTips<u8> for QuickMaskTip {
     }
 
     fn show(&self, _: &u8, ui: &mut egui::Ui) {
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+        TipCard::new().show(ui, |ui, _| {
             Text::new(self.title.clone()).show(ui);
             Text::new(self.hint.clone()).show(ui);
         });

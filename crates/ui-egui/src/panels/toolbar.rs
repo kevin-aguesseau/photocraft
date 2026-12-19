@@ -25,6 +25,8 @@ use crate::app::framework::{SourceStates, derived_states};
 
 #[path = "toolbar_quick_mask_tip.rs"]
 mod quick_mask_tip;
+#[path = "toolbar_tip_card.rs"]
+mod tip_card;
 #[path = "toolbar_tool_cards.rs"]
 mod tool_cards;
 
