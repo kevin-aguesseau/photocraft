@@ -178,7 +178,7 @@ impl Toolbox<'_> {
         if kept {
             self.run("select.saveSelection", json!({"name": channel}))?;
         }
-        let found = self.run("select.subject", json!({"sampleAllLayers": true}));
+        let found = self.run("select.subject", json!({"sampleAllLayers": true, "method": "auto"}));
         let bounds = self.document()?.selection.filter(|_| found.is_ok_and(|r| r["changed"] != false));
         if kept {
             self.run("select.loadSelection", json!({"channel": channel}))?;

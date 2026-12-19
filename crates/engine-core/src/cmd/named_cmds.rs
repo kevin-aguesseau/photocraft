@@ -344,6 +344,21 @@ pub(crate) fn find_subject(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, c
     outline(finder, smp, area, &f.logits, &[name], ctx, (half, hi))
 }
 
+/// [`find_subject`] over `layer`'s pixels in `doc` (or the composite), read in the document's CMYK
+/// profile, which a worker thread doesn't have.
+pub(crate) fn find_subject_in(
+    finder: &dyn Finder,
+    doc: &photocraft_doc::Document,
+    layer: Option<photocraft_doc::LayerId>,
+    all_layers: bool,
+    area: Rect,
+    ctx: &JobCtx,
+    span: (f32, f32),
+) -> Result<Option<Region>> {
+    let cmyk = photocraft_compose::cmyk_space(doc);
+    photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || with_doc_sampler(doc, layer, all_layers, |smp, _| find_subject(finder, smp, area, ctx, span)))
+}
+
 /// The sky in `area`.
 pub(crate) fn find_sky(finder: &dyn Finder, smp: &dyn Sampler, area: Rect, ctx: &JobCtx) -> Result<Option<Region>> {
     let found = ask(finder, &picture(smp, area), &["sky"], ctx, (0.0, 0.5))?;

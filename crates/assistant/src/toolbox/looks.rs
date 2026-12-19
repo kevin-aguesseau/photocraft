@@ -40,8 +40,8 @@ fn selecting(doc: &Document, what: &str, mode: &str, args: &Value) -> Result<(&'
             }
             ("select.byDescription", p, false)
         }
-        "subject" => ("select.subject", json!({"sampleAllLayers": true, "mode": mode}), false),
-        "background" if mode == "replace" => ("select.subject", json!({"sampleAllLayers": true}), true),
+        "subject" => ("select.subject", json!({"sampleAllLayers": true, "mode": mode, "method": "auto"}), false),
+        "background" if mode == "replace" => ("select.subject", json!({"sampleAllLayers": true, "method": "auto"}), true),
         "background" => return Err("`background` only replaces the selection; combine `subject` with subtract or intersect instead".into()),
         "sky" => ("select.sky", json!({"mode": mode}), false),
         "object" => {
@@ -331,7 +331,7 @@ impl Toolbox<'_> {
 
     pub(super) fn cut_out(&mut self, args: &Value) -> Done {
         let id = self.document()?.find(&args["layer"])?.id;
-        let v = self.run("layer.removeBackground", json!({"layer": id}))?;
+        let v = self.run("layer.removeBackground", json!({"layer": id, "method": "auto"}))?;
         self.selection_used()?;
         done(json!({"layer": v["layer"].as_u64().unwrap_or(id)}))
     }

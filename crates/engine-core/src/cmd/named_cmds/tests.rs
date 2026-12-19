@@ -220,3 +220,41 @@ fn cancelling_leaves_the_document_as_it_was() {
         assert!(s.active().unwrap().doc.selection.is_none());
     }
 }
+
+/// A subject model that takes everything it is shown for the subject.
+struct Whole;
+
+impl crate::subject_model::SubjectModel for Whole {
+    fn status(&self) -> crate::subject_model::ModelStatus {
+        crate::subject_model::ModelStatus::Ready { model: "Whole".into() }
+    }
+    fn matte(&self, image: &crate::subject_model::SubjectImage, _: &dyn Fn() -> bool) -> std::result::Result<Vec<u8>, crate::subject_model::ModelError> {
+        Ok(vec![255; image.width as usize * image.height as usize])
+    }
+    fn install(&self, _: &dyn Fn(f32, &str), _: &dyn Fn() -> bool) -> std::result::Result<(), crate::subject_model::ModelError> {
+        Ok(())
+    }
+}
+
+/// A subject model of its own comes first, then this finder, then the built-in method; asking for
+/// the built-in method gets it.
+#[test]
+fn the_finder_stands_between_the_subject_model_and_the_built_in_method() {
+    let boxes = [(300, 200, 260, 200, RED)];
+    let background = |s: &mut Session, p: Value| s.execute("layer.removeBackground", p).unwrap()["method"].clone();
+    let (mut s, finder) = with_finder(&boxes, ByColour::default());
+    s.execute("select.subject", json!({"method": "classic"})).unwrap();
+    assert!(finder.asked.lock().unwrap().is_empty());
+    // The same pixels, but another method: the first answer doesn't stand for this one.
+    s.execute("select.subject", json!({})).unwrap();
+    assert!(!finder.asked.lock().unwrap().is_empty());
+    assert_eq!(background(&mut s, json!({"method": "classic"})), json!("classic"));
+    s.undo();
+    assert_eq!(background(&mut s, json!({})), json!("named"));
+    s.undo();
+    s.set_subject_model(Some(Arc::new(Whole)));
+    assert_eq!(background(&mut s, json!({})), json!("model"));
+    s.undo();
+    s.execute("select.subject", json!({})).unwrap();
+    selects(&s, [0, 0, 1200, 600]);
+}

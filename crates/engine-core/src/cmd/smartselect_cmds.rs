@@ -1195,6 +1195,9 @@ fn object_selection(s: &mut Session, p: &Value) -> Result<Value> {
     apply(s, "Object Selection", object_edge(canvas, p, found.as_ref()).as_deref(), mode(p, "replace"))
 }
 
+/// What [`SubjectCache`] calls the finder that knows things by name.
+const BY_NAME: &str = "by name";
+
 /// Select Subject's last result (#2865), so running it again on unchanged pixels answers at
 /// once instead of recomputing superpixels, saliency and GrabCut (P29). Keyed by the pixels it
 /// was computed from: valid while [`same_pixels`](crate::layer_multi_cmds::same_pixels) (a
@@ -1208,6 +1211,9 @@ pub struct SubjectCache {
     doc_id: Option<photocraft_doc::DocId>,
     /// The sampled layer; `None` = the composite.
     target: Option<LayerId>,
+    /// The name of the subject model that found it; `None` for the built-in method. Another model
+    /// (a person can choose one in another Craft app) finds it again.
+    model: Option<String>,
     region: Option<std::sync::Arc<Region>>,
 }
 
@@ -1224,43 +1230,71 @@ fn select_subject(s: &mut Session, p: &Value) -> Result<Value> {
     // The selected layer's pixels; the composite only when no pixel layer is selected.
     let all_layers = b(p, "sampleAllLayers", false);
     let d = s.active().ok_or(EngineError::NoDocument)?;
+    // What the model reads: the active layer's subject area, else the canvas.
+    let area = d.active_layer.and_then(|id| d.doc.layer(id)).map_or(d.doc.bounds(), |l| crate::cutout_cmds::subject_area(l, d.doc.bounds(), all_layers));
+    let (model, by_model) = crate::subject_model_cmds::pick_named(s, "select.subject", p, area)?.unzip();
+    let finder = s.finder().filter(|_| model.is_none() && crate::subject_model_cmds::may_name(p));
+    let by_model = by_model.or_else(|| finder.as_ref().map(|_| BY_NAME.to_owned()));
     // What `with_doc_sampler` samples: the active layer's pixels, else the composite.
     let target = d.active_layer.filter(|id| !all_layers && d.doc.layer(*id).and_then(Layer::surface).is_some());
     let c = s.slot_or_default::<SubjectCache>();
-    let hit = c.target == target && c.doc.upgrade().is_some_and(|old| crate::layer_multi_cmds::same_pixels(&old, &d.doc));
+    let hit = c.model == by_model && c.target == target && c.doc.upgrade().is_some_and(|old| crate::layer_multi_cmds::same_pixels(&old, &d.doc));
+    let selection = mode(p, "replace");
     let region = if hit {
         c.region.clone()
+    } else if let Some(model) = model {
+        // Seconds on a graphics card, longer on the processor: a job, unlike the built-in method.
+        let doc = std::sync::Arc::clone(&d.doc);
+        let layer = d.active_layer;
+        return crate::jobs::run(
+            s,
+            "Select Subject",
+            true,
+            move |ctx| {
+                let found = crate::subject_model_cmds::find_in(&model, &doc, layer, all_layers, area, ctx)?;
+                Ok((doc, found.map(std::sync::Arc::new)))
+            },
+            move |s, (doc, region)| {
+                *s.slot_or_default_mut::<SubjectCache>() =
+                    SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, model: by_model, region: region.clone() };
+                apply_subject(s, region.as_deref(), selection)
+            },
+        );
     } else {
         let doc = std::sync::Arc::clone(&d.doc);
-        if let Some(finder) = s.finder() {
-            let (layer, m) = (d.active_layer, mode(p, "replace"));
+        if let Some(finder) = finder {
+            let layer = d.active_layer;
             let pixels = doc.clone();
             let work = move |ctx: &crate::jobs::JobCtx| {
-                with_doc_sampler(&pixels, layer, all_layers, |smp, doc| match crate::named_cmds::find_subject(&*finder, smp, doc.bounds(), ctx, (0.0, 0.95)) {
-                    Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
-                    Ok(Some(region)) => Ok(Some(region)),
+                match crate::named_cmds::find_subject_in(&*finder, &pixels, layer, all_layers, pixels.bounds(), ctx, (0.0, 0.95)) {
                     // Something it has no name for, or it failed: what stands out, as without it.
-                    Ok(None) | Err(_) => {
-                        ctx.stage(0.95, 1.0, "Finding subject", |ctl| subject::select_subject_with(smp, doc.bounds(), ctl)).map_err(|_| EngineError::Cancelled)
-                    }
-                })
+                    Ok(None) => {}
+                    Err(e) if !matches!(e, EngineError::Cancelled) => {}
+                    done => return done,
+                }
+                let found = with_doc_sampler(&pixels, layer, all_layers, |smp, doc| {
+                    ctx.stage(0.95, 1.0, "Finding subject", |ctl| subject::select_subject_with(smp, doc.bounds(), ctl))
+                });
+                found.map_err(|_| EngineError::Cancelled)
             };
             return crate::jobs::run(s, "Select Subject", true, work, move |s, region| {
                 let region = region.map(std::sync::Arc::new);
                 *s.slot_or_default_mut::<SubjectCache>() =
-                    SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
-                subject_selected(s, region.as_deref(), m)
+                    SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, model: by_model, region: region.clone() };
+                apply_subject(s, region.as_deref(), selection)
             });
         }
         let region = with_doc_sampler(&doc, d.active_layer, all_layers, |smp, doc| subject::select_subject(smp, doc.bounds())).map(std::sync::Arc::new);
-        *s.slot_or_default_mut::<SubjectCache>() = SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
+        *s.slot_or_default_mut::<SubjectCache>() =
+            SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, model: by_model, region: region.clone() };
         region
     };
-    subject_selected(s, region.as_deref(), mode(p, "replace"))
+    apply_subject(s, region.as_deref(), selection)
 }
 
-fn subject_selected(s: &mut Session, region: Option<&Region>, m: SelectionMode) -> Result<Value> {
-    let out = apply(s, "Select Subject", region, m)?;
+/// Stores Select Subject's `region` as one history step.
+fn apply_subject(s: &mut Session, region: Option<&Region>, selection: SelectionMode) -> Result<Value> {
+    let out = apply(s, "Select Subject", region, selection)?;
     // Follow the document past the selection edit just made (same pixels), so a short history
     // dropping the older state doesn't turn the next repeat into a miss.
     let cache = s.slot_or_default::<SubjectCache>();
@@ -1477,7 +1511,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.subject",
             "Subject",
             ["Select"],
-            r##"{"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace"} (samples the selected layer; the composite when no pixel layer is selected)"##,
+            r##"{"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace","method":"auto|model|classic"="auto"} (samples the selected layer; the composite when no pixel layer is selected; auto uses the subject model when it is ready)"##,
             has_doc,
             select_subject
         ),

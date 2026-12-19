@@ -1,7 +1,8 @@
 //! Remove Background, Photoshop's Quick Action for a pixel layer (Properties › Quick Actions):
 //! Select Subject with a light edge refinement, turned into a layer mask, in one history step.
 //! Like Photoshop it is non-destructive (the pixels stay; the mask hides the background), turns
-//! the Background layer into a normal layer first and has no menu item.
+//! the Background layer into a normal layer first and has no menu item. With a subject model ready
+//! (see [`crate::subject_model`]) the model finds the subject and its soft mask is used as it is.
 
 use photocraft_algo::matting::{self, RefineParams};
 use photocraft_algo::segment::{Region, Sampler, subject};
@@ -42,7 +43,7 @@ fn enabled(s: &Session) -> std::result::Result<(), String> {
 /// empty canvas around it as the subject, and the mask would reveal its whole rectangle, which a
 /// Stroke then outlines (#8235). The whole canvas when sampling all layers. [`find_subject`]
 /// widens it to the canvas for one opaque object that fills these bounds (#19672).
-fn subject_area(l: &Layer, canvas: Rect, sample_all: bool) -> Rect {
+pub(crate) fn subject_area(l: &Layer, canvas: Rect, sample_all: bool) -> Rect {
     let Some(s) = l.surface().filter(|_| !sample_all) else { return canvas };
     let empty_around = s.format().alpha && s.default_pixel().last().is_some_and(|a| *a <= 0.0);
     let b = s.content_bounds().intersect(&canvas);
@@ -140,32 +141,41 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let area = subject_area(layer, canvas, sample_all);
         (sample_all, refine, canvas, area)
     };
+    let model = crate::subject_model_cmds::pick(s, CMD, p, area)?;
     let view_before = crate::channel_cmds::view_before_step(s);
-    let finder = s.finder();
+    let finder = crate::subject_model_cmds::may_name(p).then(|| s.finder()).flatten();
     crate::jobs::edit_job_then(
         s,
         "Remove Background",
         move |doc, _, ctx| {
             // Cancel reaches the min cuts inside Select Subject, so Esc doesn't wait for them.
-            let known = finder
-                .as_deref()
-                .map(|finder| with_doc_sampler(doc, Some(id), sample_all, |smp, _| crate::named_cmds::find_subject(finder, smp, area, ctx, (0.0, 0.55))));
-            let found = match known {
-                Some(Err(EngineError::Cancelled)) => return Err(EngineError::Cancelled),
-                // Its edge is fitted to the pixels already.
-                Some(Ok(Some(region))) => Some((region, true)),
-                _ => ctx
-                    .stage(0.1, 0.6, "Finding subject", |ctl| {
-                        with_doc_sampler(doc, Some(id), sample_all, |smp, doc| find_subject(doc, id, smp, area, canvas, ctl))
-                    })
-                    .map_err(|_| EngineError::Cancelled)?,
+            let built_in = || {
+                let found = ctx.stage(0.1, 0.6, "Finding subject", |ctl| {
+                    with_doc_sampler(doc, Some(id), sample_all, |smp, doc| find_subject(doc, id, smp, area, canvas, ctl))
+                });
+                found.map_err(|_| EngineError::Cancelled)
+            };
+            // The edge of what the finder found is fitted to the pixels already.
+            let named = |region| (Some((region, true)), "named");
+            let (found, method) = match (&model, &finder) {
+                (Some(model), _) => {
+                    ctx.progress(0.1, "Finding subject");
+                    (crate::subject_model_cmds::find_in(model, doc, Some(id), sample_all, area, ctx)?.map(|region| (region, false)), "model")
+                }
+                (None, Some(finder)) => match crate::named_cmds::find_subject_in(&**finder, doc, Some(id), sample_all, area, ctx, (0.0, 0.55)) {
+                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                    Ok(Some(region)) => named(region),
+                    Ok(None) | Err(_) => (built_in()?, "classic"),
+                },
+                (None, None) => (built_in()?, "classic"),
             };
             let (region, exact) = found.ok_or_else(|| EngineError::Other("no subject found".into()))?;
             let mut surface = matting::region_surface(&region);
             if ctx.cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            if refine && !exact {
+            // A model's mask is already soft along hair and fur.
+            if refine && model.is_none() && !exact {
                 let refined = ctx.stage(0.6, 0.95, "Refining edge", |interrupt| {
                     with_doc_sampler(doc, Some(id), sample_all, |smp, _| matting::refine_surface_with_interrupt(smp, &surface, area, &REFINE, None, interrupt))
                 });
@@ -179,11 +189,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.mask = Some(mask);
             doc.selection = None;
             let b = surface.content_bounds();
-            Ok([b.x0, b.y0, b.width() as i32, b.height() as i32])
+            Ok(([b.x0, b.y0, b.width() as i32, b.height() as i32], method))
         },
-        move |s, bounds| {
+        move |s, (bounds, method)| {
             target_new_mask(s, id, view_before);
-            Ok(json!({ "layer": id.0, "bounds": bounds }))
+            Ok(json!({ "layer": id.0, "bounds": bounds, "method": method }))
         },
     )
 }
@@ -204,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Remove Background",
         menu: &[],
         shortcut: None,
-        params: r##"{"layer":id?,"sampleAllLayers":bool=false,"refine":bool=true} → {layer,bounds} (adds a layer mask from Select Subject; the Background becomes a normal layer)"##,
+        params: r##"{"layer":id?,"sampleAllLayers":bool=false,"refine":bool=true,"method":"auto"|"model"|"classic"="auto"} → {layer,bounds,method} (adds a layer mask from Select Subject; the Background becomes a normal layer; auto uses the subject model when it is ready, else the model that finds things by name, which answers as method "named"; refine applies only to classic)"##,
         enabled,
         run,
         journal: true,
